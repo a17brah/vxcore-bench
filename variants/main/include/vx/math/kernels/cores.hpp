@@ -347,7 +347,7 @@ namespace math::kernels {
 
     /// log(x + c) in the base of `C` (poly::log_tab::Ln, Log2, Log10 or Half) for a positive normal `x`, where c is the
     /// part of the argument that rounding left out of `x` (only read when `Corr` is set, and then no larger than half
-    /// an ULP of x; `log1p_eval` is the user). `shift` is subtracted from the binary exponent (the slow path of
+    /// an ULP of x; `log1p_core` and the hyperbolic functions are the users). `shift` is subtracted from the binary exponent (the slow path of
     /// `log_family` uses it for a subnormal `x` scaled up by 2^54). For any other `x` the value is finite garbage, to
     /// be replaced by the caller.
     ///
@@ -362,28 +362,23 @@ namespace math::kernels {
     /// K = log_b 2 and 1 / ln b enter as one double each: the part below them is 0.3 of 2^-53 of the result at the
     /// most (it costs about 0.3 ULP, for the large arguments, where k K is the result, and a second fma on the chain).
     ///
-    /// The correction c moves z by c 2^-k, and r by c 2^-k invc: added to r before anything is squared. The factor 2^-k
-    /// is built from the bits of tmp (the top twelve are k): 4 2^-k is the bits 0x4010... - (k << 52), a normal number
-    /// for every k up to 1024 (2^-k itself would have the bits of -inf at 1024; the factor 4 is taken off the table
-    /// entry instead).
+    /// The correction moves z by c 2^-k, and r by c 2^-k invc. It is added late (see below), so the polynomial does not
+    /// wait for it. The factor 2^-k is built from the bits of tmp (the top twelve are k) as -2 2^-k, the bits
+    /// 0xC000... - (k << 52): a number for every k up to 1024 (the bits 0x8000..., -0, there) and not an infinity as
+    /// -2^-k itself would be (0xBFF0... - (k << 52) is -inf at 1024, and c times it a NaN for an x above 1.49e308). The
+    /// factor 2 is taken off the other factor, (r - 1) / 2.
     template<class C, bool Corr, ArithBackend B>
     VX_INLINE typename B::val log_tab_impl(B b, typename B::val x, typename B::val shift, typename B::val c) {
         namespace T = poly::log_tab;
         const auto ix   = b.to_bits(x);
         const auto tmp  = b.isub(ix, b.ku(T::off));
+        const auto m    = b.iand(tmp, b.ku(0xfff0000000000000ULL));              // k << 52
         const auto kd   = b.sub(b.top12_to_double(tmp), shift);                  // k, the exponent of x
-        // z = off + the low 52 bits of tmp (the bits of x minus the top twelve bits of tmp).
-        const auto z    = b.from_bits(b.iadd(b.iand(tmp, b.ku(0x000fffffffffffffULL)), b.ku(T::off)));
+        const auto z    = b.from_bits(b.isub(ix, m));                            // x 2^-k, in [off, 2 off)
         const auto idx  = b.ishr(tmp, T::cell_shift);                            // the cell in the low three bits
         const auto invc = b.from_bits(b.lookup8_bits(T::invc, idx));
         const auto logc = b.from_bits(b.lookup8_bits(C::logc, idx));
-        auto r = b.fma(z, invc, b.k(-1.0));
-        if constexpr (Corr) {
-            // x + c instead of x (c the part of it that x lost): z moves by c 2^-k, and r by c 2^-k invc. 4 2^-k is the
-            // bits 0x4010... - (k << 52): for k up to 1024, where 2^-k itself would have the bits of -inf (c is 0 there).
-            const auto sc = b.from_bits(b.isub(b.ku(0x4010000000000000ULL), b.iand(tmp, b.ku(0xfff0000000000000ULL))));
-            r = b.fma(b.mul(c, sc), b.mul(invc, b.k(0.25)), r);
-        }
+        const auto r    = b.fma(z, invc, b.k(-1.0));
         const auto r2   = b.mul(r, r);
         const auto r4   = b.mul(r2, r2);
         const auto r8   = b.mul(r4, r4);
@@ -391,9 +386,24 @@ namespace math::kernels {
         typename B::val hi;
         if constexpr (C::k_hi == 1.0) hi = b.add(kd, logc);
         else hi = b.fma(kd, b.k(C::k_hi), logc);
+        auto rc = r;
+        if constexpr (Corr) {
+            // log(x + c) = log(x) + c / x to first order (c / x is under 2^-53, so the second order is under 2^-106),
+            // and c / x = c 2^-k / z = c 2^-k invc / (1 + r) = t (1 - r + r^2 ...) with t = c 2^-k invc. Only t (1 - r)
+            // is needed: the r^2 left over is 0.003 of a quantity that is below 2^-53 of x, which is below 0.06 ULP of
+            // the result. It is added to r after the polynomial has started (the polynomial of r alone is what the
+            // chain waits for; c comes from the sums and the square root before it, and is later than r in the
+            // hyperbolic functions), in one fma: rc = r + t (1 - r) = r - (-2 t) ((r - 1) / 2) with -2 t = c (-2 2^-k
+            // invc), the sign in the bits of the scale. (r - 1) / 2 is rounded: 1e-16 of a factor that needs 1e-3. The
+            // bits of -2 2^-k are 0xC000... - (k << 52), the exponent field 1024 - k: -0 for k = 1024 (c is of no
+            // weight there), and k stays in [-53, 1024] for every lane that is not repaired.
+            const auto nsci = b.mul(b.from_bits(b.isub(b.ku(0xC000000000000000ULL), m)), invc);
+            const auto rmh  = b.fma(r, b.k(0.5), b.k(-0.5));
+            rc = b.fma(b.mul(c, nsci), rmh, r);
+        }
         typename B::val u;
-        if constexpr (C::s_hi == 1.0) u = b.add(hi, r);
-        else u = b.fma(r, b.k(C::s_hi), hi);
+        if constexpr (C::s_hi == 1.0) u = b.add(hi, rc);
+        else u = b.fma(rc, b.k(C::s_hi), hi);
         return b.fma(r2, q, u);
     }
     template<class C, ArithBackend B>
@@ -942,21 +952,6 @@ namespace math::kernels {
         return b.copysign(out, x);
     }
 
-    /// The logarithm in the base of `C` of 1 + w + wl, for w > -1 a double and wl a correction no larger than the
-    /// rounding of w (the lost part of a sum or a product): u = 1 + w rounded, and c = (w - (u - 1)) + wl what that
-    /// rounding lost. For -1 < w < 2^53 `w - (u - 1)` is exact; beyond 2^53 it is not needed (c / u is under 2^-53 there,
-    /// and the result is over 36). log(u + c) is the table logarithm of `log_tab_impl` for u, with c moved into r (z 2^k
-    /// = u, so r changes by c 2^-k invc: exact to first order in c / u, which is 2^-53, so the error is under 2^-106).
-    /// There is no cancellation in 1 + w to repair afterwards and no division. A lane where u is not a finite positive
-    /// number (w <= -1, +inf, NaN) gives something unspecified: the callers repair it.
-    template<class C, bool Extra, ArithBackend B>
-    VX_INLINE typename B::val log1p_eval(B b, typename B::val w, typename B::val wl) {
-        const auto one = b.k(1.0);
-        const auto u   = b.add(one, w);
-        auto c         = b.sub(w, b.sub(u, one));
-        if constexpr (Extra) c = b.add(c, wl);
-        return log_tab_impl<C, true, B>(b, u, b.k(0.0), c);
-    }
     /// The repairs of the lanes where u = 1 + x is not a finite positive number: x = -1 gives -inf, x < -1 NaN, x = +inf
     /// itself, NaN NaN. Behind one test that every lane is fine (`all_normal_positive` may only skip work whose result
     /// every lane discards, and each lane is repaired by its own value).
@@ -971,13 +966,21 @@ namespace math::kernels {
         }
         return r;
     }
-    /// log1p(x) for every double, max error 1.93 ULP: log1p(+-0) = +-0 and log1p(x) = x for |x| < 2^-53, log1p(-1) =
-    /// -inf, log1p(x < -1) = NaN, log1p(+inf) = +inf, NaN kept. `log1p_eval` with w = x. The sign of zero: copysign(r,
+    /// log1p(x) for every double, max error 2.7 ULP (dense search, 2 000 000 points an interval: 2.63 in [0.01, 1], 2.44 in
+    /// [0.01, 0.25], 2.41 in [1, 1e5], 1.5 below 0.01, where the late correction of `log_tab_impl` rounds with the sum
+    /// that holds the result): log1p(+-0) = +-0 and log1p(x) = x for |x| < 2^-53, log1p(-1) =
+    /// -inf, log1p(x < -1) = NaN, log1p(+inf) = +inf, NaN kept. u = 1 + x rounded, and c = x - (u - 1) what that
+    /// rounding lost (exact for -1 < x < 2^53, and beyond that c / u is under 2^-53 and the result over 36 where it
+    /// is not needed): log(u + c) is the table logarithm of u (`log_tab_impl`) with c moved into the reduced argument
+    /// (z 2^k = u, so r changes by c 2^-k invc: exact to first order in c / u, which is 2^-53, so the error is under
+    /// 2^-106). There is no cancellation in 1 + x to repair afterwards and no division. The sign of zero: copysign(r,
     /// x) is r except for x = -0, where the sum of the zeros is +0.
     template<ArithBackend B>
     VX_INLINE typename B::val log1p_core(B b, typename B::val x) {
-        const auto r = b.copysign(log1p_eval<poly::log_tab::Ln, false, B>(b, x, x), x);
-        return log1p_repair<B>(b, b.add(b.k(1.0), x), x, r);
+        const auto u   = b.add(b.k(1.0), x);
+        const auto c   = b.sub(x, b.sub(u, b.k(1.0)));                    // what the sum lost
+        const auto r   = b.copysign(log_tab_impl<poly::log_tab::Ln, true, B>(b, u, b.k(0.0), c), x);
+        return log1p_repair<B>(b, u, x, r);
     }
     template<ArithBackend B>
     VX_INLINE typename B::val sqrt_core(B b, typename B::val x) { return b.sqrt(x); }
@@ -1085,6 +1088,12 @@ namespace math::kernels {
     VX_INLINE typename B::val reciprocal_rough(B b, typename B::val q) {
         return b.from_bits(b.isub(b.ku(0x7FDE6238DA3C2118ULL - (static_cast<std::uint64_t>(Halvings) << 52)), b.to_bits(q)));
     }
+    /// `-reciprocal_rough<Halvings>(q)`: the same bits with the sign set (the constant plus 2^63, no borrow reaches it),
+    /// for a remainder computed with the opposite sign.
+    template<int Halvings, ArithBackend B>
+    VX_INLINE typename B::val negative_reciprocal_rough(B b, typename B::val q) {
+        return b.from_bits(b.isub(b.ku(0xFFDE6238DA3C2118ULL - (static_cast<std::uint64_t>(Halvings) << 52)), b.to_bits(q)));
+    }
     /// The result of asinh and acosh for an argument above 2^510, where 2 x^2 would overflow: log(x) + ln 2, which they
     /// are there to within 2^-1000. Applied to the lanes above 2^510 (so every lane has one value, whatever the lanes
     /// beside it), after a test that every lane is below it (and so, being positive, a number).
@@ -1092,38 +1101,45 @@ namespace math::kernels {
     VX_INLINE typename B::val hyperbolic_huge(B b, typename B::val a, typename B::val r) {
         return b.select_lt(b.k(0x1p510), a, b.add(log_core<B>(b, a), b.k(poly::k_ln2)), r);
     }
-    /// asinh(x) = copysign(log(|x| + sqrt(|x|^2 + 1)), x), max error 2.43 ULP.
+    /// asinh(x) = copysign(log(|x| + sqrt(|x|^2 + 1)), x), max error 2.7 ULP (dense search, 2 000 000 points an interval:
+    /// 2.63 on [-3, 3], 2.15 on [3, 1e8]).
     ///
     /// With y = |x| + sqrt(|x|^2 + 1), y^2 = 1 + 2 |x| y, so asinh(x) = log1p(w) / 2 with w = 2 |x| y. That w is as exact
     /// as y is in relative terms, where log(y) would need y to 2^-53 absolute (y is 1 + |x| for small |x|, which asks
     /// for a double-double square root, with a division for its correction). So y = yh + yl is the sum of q = sqrt(s),
     /// s = 1 + |x|^2 (one fma), and |x|, with what the sum lost (Fast2Sum: q >= |x|) and the rounding of the root: s - q^2
     /// is exact (an fma) and sqrt(s) = q + (s - q^2) / (2 q), where the quotient is needed to 5% only (it is below
-    /// 2^-53 q, and the result takes it at a relative 2^-53: `reciprocal_rough`). `log1p_eval` then takes w = 2 |x| yh
-    /// and wl, the rounding of that product and 2 |x| yl, with the half of the logarithm in the constants (`Half`: each
-    /// one is exactly half of `Ln`'s). asinh(+-0) = +-0 and asinh(x) = x for tiny x come out of the arithmetic.
+    /// 2^-53 q, and the result takes it at a relative 2^-53: `negative_reciprocal_rough`). The logarithm of u = 1 + 2 |x| yh and
+    /// what that sum lost, the rounding of the product and 2 |x| yl, are then the table logarithm of `log_tab_impl`,
+    /// with the half of the logarithm in the constants (`Half`: each one is exactly half of `Ln`'s). asinh(+-0) = +-0 and asinh(x) = x for tiny x come out of the arithmetic.
     ///
     /// Above 2^510 (where w overflows at 2^511) and for +-inf and NaN `hyperbolic_huge` takes over, behind one test that
     /// every lane is below it. A NaN gives NaN, an infinity log(inf) + ln 2 = inf.
     template<ArithBackend B>
     VX_INLINE typename B::val asinh_core(B b, typename B::val x) {
+        const auto one = b.k(1.0);
         const auto ax  = b.abs(x);
-        const auto s   = b.fma(ax, ax, b.k(1.0));
+        const auto s   = b.fma(ax, ax, one);
         const auto q   = b.sqrt(s);
-        const auto h   = b.mul(b.fma(b.neg(q), q, s), reciprocal_rough<1, B>(b, q));   // sqrt(s) = q + h
+        const auto ns  = b.neg(s);                                           // while the root is computed
+        const auto h   = b.mul(b.fma(q, q, ns), negative_reciprocal_rough<1, B>(b, q));   // sqrt(s) = q + h, (q^2 - s) / (-2 q)
         const auto yh  = b.add(q, ax);
         const auto yl  = b.add(b.sub(ax, b.sub(yh, q)), h);
         const auto n2  = b.add(ax, ax);
-        const auto w   = b.mul(n2, yh);
-        const auto wl  = b.fma(n2, yl, b.fma(n2, yh, b.neg(w)));
-        auto r = log1p_eval<poly::log_tab::Half, true, B>(b, w, wl);
+        // 1 + w = 1 + 2 |x| (yh + yl) = u + c: u = 1 + n2 yh rounded once, and c what that lost (n2 yh - (u - 1) in one
+        // fma: u - 1 is exact) plus n2 yl.
+        const auto u   = b.fma(n2, yh, one);
+        const auto nm  = b.sub(one, u);
+        const auto c   = b.fma(n2, yl, b.fma(n2, yh, nm));
+        auto r = log_tab_impl<poly::log_tab::Half, true, B>(b, u, b.k(0.0), c);
         if (!b.all_bits_slt(b.to_bits(ax), b.ku(0x5FD0000000000000ULL))) {   // every lane below 2^510 (and a number)
             r = hyperbolic_huge<B>(b, ax, r);
             r = keep_nan<B>(b, x, r);
         }
         return b.copysign(r, x);
     }
-    /// acosh(x) = log(x + sqrt(x^2 - 1)) for x >= 1, max error 2.17 ULP; x < 1 gives NaN.
+    /// acosh(x) = log(x + sqrt(x^2 - 1)) for x >= 1, max error 2.5 ULP (dense search, 2 000 000 points an interval:
+    /// 2.29 on [1, 3], 2.50 on 1 + t); x < 1 gives NaN.
     ///
     /// As `asinh_core`: y = x + Q, Q = sqrt(x^2 - 1), and y^2 = 1 + 2 Q y, so acosh(x) = log1p(w) / 2 with w = 2 Q y: a
     /// product, whose two factors are known to a relative 2^-53 and whose rounding an fma recovers (the difference
@@ -1137,16 +1153,20 @@ namespace math::kernels {
     /// sqrt does: for x <= -1 s is positive, and so is the sum), above 2^510 `hyperbolic_huge`, NaN NaN.
     template<ArithBackend B>
     VX_INLINE typename B::val acosh_core(B b, typename B::val x) {
+        const auto one = b.k(1.0);
         const auto t   = b.add(x, b.k(-1.0));
-        const auto s   = b.fma(t, t, b.add(t, t));
+        const auto s   = b.fma(t, t, b.fma(x, b.k(2.0), b.k(-2.0)));   // 2 (x - 1) beside x - 1, not after it
         const auto q   = b.sqrt(s);
-        const auto h2  = b.mul(b.fma(b.neg(q), q, s), reciprocal_rough<0, B>(b, q));
+        const auto ns  = b.neg(s);
+        const auto h2  = b.mul(b.fma(q, q, ns), negative_reciprocal_rough<0, B>(b, q));   // (q^2 - s) / (-q)
         const auto yh  = b.add(x, q);
         const auto ey  = b.sub(q, b.sub(yh, x));
         const auto p   = b.add(q, q);
-        const auto w   = b.mul(p, yh);
-        const auto wl  = b.fma(p, ey, b.fma(h2, b.add(q, yh), b.fma(p, yh, b.neg(w))));
-        auto r = log1p_eval<poly::log_tab::Half, true, B>(b, w, wl);
+        const auto u   = b.fma(p, yh, one);
+        const auto nm  = b.sub(one, u);
+        const auto ca  = b.fma(p, yh, nm);                                // what u = 1 + p yh lost
+        const auto c   = b.add(ca, b.fma(p, ey, b.mul(h2, b.add(q, yh))));
+        auto r = log_tab_impl<poly::log_tab::Half, true, B>(b, u, b.k(0.0), c);
         // Every lane in [1, 2^510): bits(x) + 2^62 + 2^52 (so that 1.0 gets 2^63, and a signed comparison orders as an
         // unsigned one) is below the same for 2^510.
         if (!b.all_bits_slt(b.iadd(b.to_bits(x), b.ku(0x4010000000000000ULL)), b.ku(0x9FE0000000000000ULL))) {
@@ -1156,26 +1176,34 @@ namespace math::kernels {
         }
         return r;
     }
-    /// atanh(x) = copysign(log1p(2 |x| / (1 - |x|)) / 2, x), max error 2.64 ULP; |x| = 1 gives +-inf (the quotient
-    /// is +inf), |x| > 1 gives NaN (it is below -2: log1p says NaN), NaN gives NaN and atanh(+-0) = +-0.
+    /// atanh(x) = copysign(log((1 + |x|) / (1 - |x|)) / 2, x), max error 2.4 ULP (dense search, 2 000 000 points an interval:
+    /// 2.39 on [-0.99, 0.99], 2.12 on 1 - t); exactly odd; |x| = 1 gives +-inf (the
+    /// quotient is +inf), |x| > 1 gives NaN (the quotient is negative), NaN gives NaN and atanh(+-0) = +-0.
     ///
-    /// v = n / d with n = 2 |x| (exact) and d = 1 - |x| rounded would pass the rounding of d (up to one ULP of v) and of
-    /// the division (half) on to log1p, which has two ULP of its own. So log1p gets the rest as well: v + c, with
-    /// c = (n - v (d + dl)) / d, where dl = 1 - |x| - d (exact: Fast2Sum), n - v d is the exact remainder of the division
-    /// (an fma), and 1 / d = 1 + |x| / d = 1 + v / 2. The same series of operations on a quotient would need another
-    /// division.
+    /// u = np / d with np = 1 + |x| and d = 1 - |x|, rounded, would pass the roundings of np, of d (up to one ULP each)
+    /// and of the division (half) on to the logarithm, which has two ULP of its own, and for a small x those are all
+    /// the result has (u is 1 + 2 |x| rounded): the logarithm is taken of u + c with c = (np + enp - u (d + dl)) / d,
+    /// where enp = 1 + |x| - np and dl = 1 - |x| - d are exact (Fast2Sum), np - u d is the exact remainder of the
+    /// division (an fma), and 1 / d = (u + 1) / 2 (so that the correction needs no division). The logarithm of the
+    /// quotient replaces log1p(2 |x| / (1 - |x|)): one operation less ahead of the logarithm, the sum 1 + v with its
+    /// error gone. Where u is not a positive finite number (|x| >= 1, NaN) `log1p_repair` takes the lane. The division
+    /// stays: a difference of two logarithms, and a quotient from a seed and Newton steps (vrcp14pd on AVX-512), were
+    /// 10 to 40% slower on a Cascade Lake Xeon (docs/kernel_perf_guide.md). Taking `|x|` first costs 3% on AVX-512 and
+    /// gives exactly odd results.
     template<ArithBackend B>
     VX_INLINE typename B::val atanh_core(B b, typename B::val x) {
-        const auto ax  = b.abs(x);
         const auto one = b.k(1.0);
-        const auto n   = b.add(ax, ax);
+        const auto ax  = b.abs(x);
+        const auto np  = b.add(one, ax);
+        const auto enp = b.sub(ax, b.sub(np, one));               // np + enp = 1 + |x| exactly
         const auto d   = b.sub(one, ax);
-        const auto dl  = b.sub(b.neg(ax), b.sub(d, one));
-        const auto v   = b.div(n, d);
-        const auto e   = b.fma(b.neg(v), dl, b.fma(b.neg(v), d, n));
-        const auto c   = b.mul(e, b.fma(v, b.k(0.5), one));
-        const auto r   = log1p_eval<poly::log_tab::Half, true, B>(b, v, c);
-        return b.copysign(log1p_repair<B>(b, b.add(one, v), v, r), x);
+        const auto dl  = b.sub(b.sub(one, d), ax);                // d + dl = 1 - |x| exactly
+        const auto u   = b.div(np, d);
+        const auto e   = b.fma(b.neg(u), d, np);                  // np - u d, exact
+        const auto g   = b.add(b.fma(b.neg(u), dl, e), enp);      // (1 + |x|) - u (1 - |x|)
+        const auto c   = b.mul(g, b.fma(u, b.k(0.5), b.k(0.5)));  // g / (1 - |x|), 1 / (1 - |x|) = (u + 1) / 2
+        const auto r   = log_tab_impl<poly::log_tab::Half, true, B>(b, u, b.k(0.0), c);
+        return b.copysign(log1p_repair<B>(b, u, u, r), x);
     }
 
     /// erfc(x), max error 1.48 ULP (dense search, tests/vx/test_math.cpp): a table of erfc and its derivative on the

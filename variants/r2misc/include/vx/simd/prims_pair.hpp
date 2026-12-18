@@ -14,7 +14,6 @@ namespace detail {
         using H = Prims<Half>;
         static constexpr std::size_t lanes = 2u * H::lanes;
         static constexpr std::size_t alignment = H::alignment;
-        static constexpr bool fast_recip = H::fast_recip;
         using f64 = PairReg<typename H::f64>;
         using i64 = PairReg<typename H::i64>;
         using mask = PairReg<typename H::mask>;
@@ -86,7 +85,6 @@ namespace detail {
 
         VX_PAIR_F2(add) VX_PAIR_F2(sub) VX_PAIR_F2(mul) VX_PAIR_F2(div) VX_PAIR_F2(min) VX_PAIR_F2(max)
         VX_PAIR_F1(neg) VX_PAIR_F1(abs) VX_PAIR_F1(sqrt) VX_PAIR_F1(floor) VX_PAIR_F1(ceil) VX_PAIR_F1(trunc)
-        VX_PAIR_F1(recip_estimate)
         VX_PAIR_F1(round_even) VX_PAIR_F3(fma) VX_PAIR_F3(fnma)
 
         VX_INLINE static double reduce_add(const f64& a) noexcept { return H::reduce_add(a.lo) + H::reduce_add(a.hi); }

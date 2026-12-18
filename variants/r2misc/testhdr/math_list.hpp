@@ -5,9 +5,7 @@
 /// The interval is where the result is finite and the function is meant to be used. Outside it the tests still
 /// require every width and every target to agree bit for bit; they do not measure accuracy there.
 
-#include <bit>
 #include <cfloat>
-#include <cstdint>
 
 #define VXT_MATH_UNARY(X)                                                                                              \
     X(exp, -745.0, 709.75)                                                                                             \
@@ -62,23 +60,5 @@ namespace vxt {
 #undef VXT_INFO
             {"pow", 1e-6, 1e6, true},
     };
-
-    /// The functions whose widths may differ in the last bits: `atan` on AVX-512 takes its quotient from the reciprocal
-    /// estimate `vrcp14pd` (`quotient` in cores.hpp), which is within 0.53 ULP of the division and not always the same
-    /// bit. The widths then agree to `k_width_ulps` ULP, and on the special values exactly. Every other function gives
-    /// the same bits on every width.
-    inline constexpr bool widths_may_differ(int fn) { return fn == fn_atan; }
-    inline constexpr std::uint64_t k_width_ulps = 2;
-
-    /// The same bits (any NaN equals any NaN), or finite non-zero numbers of one sign at most `n` ULP apart.
-    inline bool within_ulps(double a, double b, std::uint64_t n) {
-        if (a != a || b != b) return a != a && b != b;
-        const auto ua = std::bit_cast<std::uint64_t>(a), ub = std::bit_cast<std::uint64_t>(b);
-        if (ua == ub) return true;
-        if ((ua ^ ub) >> 63 != 0 || a == 0.0 || b == 0.0 || (ua & 0x7FFFFFFFFFFFFFFFULL) >= 0x7FF0000000000000ULL ||
-            (ub & 0x7FFFFFFFFFFFFFFFULL) >= 0x7FF0000000000000ULL)
-            return false;
-        return (ua > ub ? ua - ub : ub - ua) <= n;
-    }
 
 } // namespace vxt

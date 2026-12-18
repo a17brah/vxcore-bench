@@ -44,8 +44,6 @@ namespace math::kernels {
         template<class V> [[nodiscard]] VX_INLINE V floor_of(const V& a) noexcept { return floor(a); }
         template<class V> [[nodiscard]] VX_INLINE V copysign_of(const V& m, const V& s) noexcept { return copysign(m, s); }
         template<class V> [[nodiscard]] VX_INLINE V fma_of(const V& a, const V& b, const V& c) noexcept { return fma(a, b, c); }
-        template<class V> [[nodiscard]] VX_INLINE V fnma_of(const V& a, const V& b, const V& c) noexcept { return fnma(a, b, c); }
-        template<class V> [[nodiscard]] VX_INLINE V recip_estimate_of(const V& a) noexcept { return recip_estimate(a); }
         template<class V> [[nodiscard]] VX_INLINE V min_of(const V& a, const V& b) noexcept { return min(a, b); }
         template<class V> [[nodiscard]] VX_INLINE V max_of(const V& a, const V& b) noexcept { return max(a, b); }
     } // namespace fwd
@@ -68,12 +66,6 @@ namespace math::kernels {
         VX_INLINE static V floor(const V& a) noexcept { return fwd::floor_of(a); }
         VX_INLINE static V copysign(const V& m, const V& s) noexcept { return fwd::copysign_of(m, s); }
         VX_INLINE static V fma(const V& a, const V& b, const V& c) noexcept { return fwd::fma_of(a, b, c); }
-        /// `c - a b` with one rounding.
-        VX_INLINE static V fnma(const V& a, const V& b, const V& c) noexcept { return fwd::fnma_of(a, b, c); }
-        /// An estimate of `1 / a` (relative error at most 2^-14 for 2^-1000 <= |a| <= 2^1000): the instruction `vrcp14pd`
-        /// on AVX-512, the division on every other ABI. Not the same bits on every ABI. `fast_recip` tells which.
-        VX_INLINE static V recip_estimate(const V& a) noexcept { return fwd::recip_estimate_of(a); }
-        static constexpr bool fast_recip = V::fast_recip;
         /// The x86 `vminpd` / `vmaxpd`: `a < b ? a : b` and `a > b ? a : b`, so a NaN in either operand gives `b`.
         VX_INLINE static V min(const V& a, const V& b) noexcept { return fwd::min_of(a, b); }
         VX_INLINE static V max(const V& a, const V& b) noexcept { return fwd::max_of(a, b); }

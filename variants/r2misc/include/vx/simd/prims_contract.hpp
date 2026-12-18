@@ -19,13 +19,6 @@
 ///   - `gather_adjacent(base, k, lo, hi)` is `lo = base[k]`, `hi = base[k + 1]` in every lane, for a table index `k`
 ///     of int32 (`idx`) or of int64 lanes, by loads of 16 bytes at scalar offsets: no gather instruction.
 ///   - `load_first(p, n)` reads `p[0..n)` and nothing else; `store_first(p, n, v)` writes `p[0..n)` and nothing else.
-///
-/// The one operation that is NOT bit-identical across ABIs is `recip_estimate(a)`, an estimate of 1 / a: for a NaN a a
-/// NaN, for a = +-0 +-inf, for a = +-inf +-0, and for 2^-1000 <= |a| <= 2^1000 a number with relative error at most
-/// 2^-14 (the x86 `vrcp14pd`; the other ABIs give the correctly rounded quotient, which is within that). Elsewhere (a
-/// subnormal, or a result that is not normal) it is unspecified, but a number or infinity or NaN, never a trap.
-/// `fast_recip` says that it is cheaper than the division (a single instruction that does not occupy the divider), so
-/// that a kernel may choose a refinement of it over `div`. simd_checks.cpp tests it against that bound.
 
 #include "vx/base/config.hpp"
 #include "vx/simd/abi.hpp"
@@ -63,7 +56,6 @@ namespace detail {
                                      std::int32_t* p32, double d, std::int64_t s, std::size_t n, int sh) {
         { P::lanes } -> std::convertible_to<std::size_t>;
         { P::alignment } -> std::convertible_to<std::size_t>;
-        { P::fast_recip } -> std::convertible_to<bool>;
 
         // Construction and memory.
         { P::zero_f64() } -> std::same_as<typename P::f64>;
@@ -89,7 +81,6 @@ namespace detail {
         { P::sub(f, f) } -> std::same_as<typename P::f64>;
         { P::mul(f, f) } -> std::same_as<typename P::f64>;
         { P::div(f, f) } -> std::same_as<typename P::f64>;
-        { P::recip_estimate(f) } -> std::same_as<typename P::f64>;
         { P::neg(f) } -> std::same_as<typename P::f64>;
         { P::abs(f) } -> std::same_as<typename P::f64>;
         { P::min(f, f) } -> std::same_as<typename P::f64>;

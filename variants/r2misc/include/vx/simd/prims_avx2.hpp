@@ -40,7 +40,6 @@ namespace detail {
     struct Prims<abi::Avx2> {
         static constexpr std::size_t lanes = 4u;
         static constexpr std::size_t alignment = 32u;
-        static constexpr bool fast_recip = false;   // no double-precision reciprocal estimate: `recip_estimate` divides
         using f64 = __m256d;
         using i64 = __m256i;
         using mask = __m256d;
@@ -85,7 +84,6 @@ namespace detail {
         VX_INLINE static f64 sub(f64 a, f64 b) noexcept { return _mm256_sub_pd(a, b); }
         VX_INLINE static f64 mul(f64 a, f64 b) noexcept { return _mm256_mul_pd(a, b); }
         VX_INLINE static f64 div(f64 a, f64 b) noexcept { return _mm256_div_pd(a, b); }
-        VX_INLINE static f64 recip_estimate(f64 a) noexcept { return _mm256_div_pd(_mm256_set1_pd(1.0), a); }
         VX_INLINE static f64 neg(f64 a) noexcept { return _mm256_xor_pd(a, _mm256_set1_pd(-0.0)); }
         VX_INLINE static f64 abs(f64 a) noexcept { return _mm256_andnot_pd(_mm256_set1_pd(-0.0), a); }
         /// `vminpd(a, b)` is `a < b ? a : b`.

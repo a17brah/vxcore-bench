@@ -94,8 +94,6 @@ public:
     using mask_type = Mask<T, Abi>;
     static constexpr std::size_t lanes = P::lanes;
     static constexpr std::size_t alignment = P::alignment;
-    /// Whether `recip_estimate` is cheaper than a division on this ABI (a double batch).
-    static constexpr bool fast_recip = P::fast_recip;
 
     register_type data;
 
@@ -283,12 +281,6 @@ public:
     [[nodiscard]] VX_INLINE friend Batch sqrt(const Batch& a) noexcept requires is_float
     {
         return from_register(P::sqrt(a.data));
-    }
-    /// An estimate of `1 / a`, relative error at most 2^-14 for 2^-1000 <= |a| <= 2^1000 (see prims_contract.hpp): one
-    /// instruction on AVX-512 (`vrcp14pd`) and the division elsewhere. Not the same bits on every ABI.
-    [[nodiscard]] VX_INLINE friend Batch recip_estimate(const Batch& a) noexcept requires is_float
-    {
-        return from_register(P::recip_estimate(a.data));
     }
     [[nodiscard]] VX_INLINE friend Batch floor(const Batch& a) noexcept requires is_float
     {

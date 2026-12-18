@@ -15,7 +15,6 @@ namespace detail {
     struct Prims<abi::Scalar> {
         static constexpr std::size_t lanes = 1u;
         static constexpr std::size_t alignment = alignof(double);
-        static constexpr bool fast_recip = false;   // `recip_estimate` is the division
         using f64 = double;
         using i64 = std::int64_t;
         using mask = bool;
@@ -50,7 +49,6 @@ namespace detail {
         VX_INLINE static constexpr f64 sub(f64 a, f64 b) noexcept { return a - b; }
         VX_INLINE static constexpr f64 mul(f64 a, f64 b) noexcept { return a * b; }
         VX_INLINE static constexpr f64 div(f64 a, f64 b) noexcept { return a / b; }
-        VX_INLINE static constexpr f64 recip_estimate(f64 a) noexcept { return 1.0 / a; }
         VX_INLINE static constexpr f64 neg(f64 a) noexcept {
             return std::bit_cast<double>(std::bit_cast<u64>(a) ^ 0x8000000000000000ULL);
         }

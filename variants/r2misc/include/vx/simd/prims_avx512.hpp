@@ -15,7 +15,6 @@ namespace detail {
     struct Prims<abi::Avx512> {
         static constexpr std::size_t lanes = 8u;
         static constexpr std::size_t alignment = 64u;
-        static constexpr bool fast_recip = true;
         using f64 = __m512d;
         using i64 = __m512i;
         using mask = __mmask8;
@@ -52,8 +51,6 @@ namespace detail {
         VX_INLINE static f64 sub(f64 a, f64 b) noexcept { return _mm512_sub_pd(a, b); }
         VX_INLINE static f64 mul(f64 a, f64 b) noexcept { return _mm512_mul_pd(a, b); }
         VX_INLINE static f64 div(f64 a, f64 b) noexcept { return _mm512_div_pd(a, b); }
-        /// `vrcp14pd`: relative error below 2^-14, a subnormal source or a result that is not normal is not specified.
-        VX_INLINE static f64 recip_estimate(f64 a) noexcept { return _mm512_rcp14_pd(a); }
         VX_INLINE static f64 neg(f64 a) noexcept { return _mm512_xor_pd(a, _mm512_set1_pd(-0.0)); }
         VX_INLINE static f64 abs(f64 a) noexcept { return _mm512_andnot_pd(_mm512_set1_pd(-0.0), a); }
         VX_INLINE static f64 min(f64 a, f64 b) noexcept { return _mm512_min_pd(a, b); }

@@ -60,9 +60,6 @@ namespace math::kernels {
         { b.floor(v) }              -> std::same_as<typename B::val>;
         { b.copysign(v, v) }        -> std::same_as<typename B::val>;
         { b.fma(v, v, v) }          -> std::same_as<typename B::val>;
-        { b.fnma(v, v, v) }         -> std::same_as<typename B::val>;   // c - a b, one rounding
-        { b.recip_estimate(v) }     -> std::same_as<typename B::val>;   // 1 / a to 2^-14 (or the division), see `quotient`
-        { B::fast_recip }           -> std::convertible_to<bool>;       // recip_estimate is cheaper than div
         { b.min(v, v) }             -> std::same_as<typename B::val>;   // vminpd: `a < c ? a : c`, a NaN gives the second
         { b.max(v, v) }             -> std::same_as<typename B::val>;   // vmaxpd: `a > c ? a : c`, a NaN gives the second
         { b.round_nearest(v) }      -> std::same_as<typename B::val>;
@@ -185,25 +182,6 @@ namespace math::kernels {
         for (; i < N; i += 2)
             acc = b.fma(acc, x2, b.fma(b.k(c[i]), x, b.k(c[i + 1])));
         return acc;
-    }
-
-    /// n / d for a finite d with 2^-1000 <= |d| <= 2^1000 (and a finite n): `div` (0.5 ULP) where a division is the
-    /// cheaper way (`B::fast_recip` false: scalar and AVX2), and on AVX-512 the reciprocal estimate `vrcp14pd` (2^-14)
-    /// refined to the same quotient to within 0.53 ULP and a different last bit in about one lane of eight: one
-    /// Newton step on the reciprocal (2^-28), the quotient from it, and the remainder n - q d (one fma, exact enough)
-    /// added back through the reciprocal: the error left is 2^-56 relative to q, then the rounding of that last fma.
-    /// Not the same bits on every ABI. For a d outside the range the estimate may be zero or infinite, and the
-    /// quotient is a number, infinity or NaN that the caller must not need (atan: |x| > 2^1000, where atan is pi/2).
-    template<ArithBackend B>
-    VX_INLINE typename B::val quotient(B b, typename B::val n, typename B::val d) {
-        if constexpr (B::fast_recip) {
-            const auto r0 = b.recip_estimate(d);
-            const auto r1 = b.fma(r0, b.fnma(d, r0, b.k(1.0)), r0);
-            const auto q0 = b.mul(n, r1);
-            return b.fma(b.fnma(q0, d, n), r1, q0);
-        } else {
-            return b.div(n, d);
-        }
     }
 
     /// `s + e = a + c` exactly, `s` the rounded sum (Knuth's TwoSum: no condition on the sizes of `a` and `c`).
@@ -1692,13 +1670,17 @@ namespace math::kernels {
     template<ArithBackend B>
     VX_INLINE typename B::val erfinv_core(B b, typename B::val x) {
         namespace R = poly::ninv_rows;
-        // 1 - |x| rounds to 1 for |x| <= 2^-54 (the tie goes to 1), which is past the last piece of the table, where
-        // its polynomial is not Q at all (0.8945 where Q(1) = sqrt(pi)/2 = 0.88623). The `min` reads the end of the last
-        // piece instead, Q(1 - 2^-53) = sqrt(pi)/2 to the error of the polynomial. (A NaN x gives a NaN t, which `min`
-        // returns: it takes its second operand when either is NaN.)
-        const auto t = b.min(b.k(0x1.fffffffffffffp-1), b.sub(b.k(1.0), b.abs(x)));
-        const auto q = ninv_rows_eval<B>(b, R::erf_rows, R::erf_base, t);
+        const auto ax = b.abs(x);
+        const auto t  = b.sub(b.k(1.0), ax);
+        const auto q  = ninv_rows_eval<B>(b, R::erf_rows, R::erf_base, t);
         auto r = b.mul(x, q);
+        // 1 - |x| rounds to 1 for |x| <= 2^-54 (the tie goes to 1), which is past the last piece of the table, where
+        // its polynomial is not Q at all (0.8945 where Q(1) = sqrt(pi)/2 = 0.88623). There erfinv(x) is x sqrt(pi)/2
+        // to the rounding (the next term is x^2 pi/12, below 2^-107). A clamp of t in front of the table (`min`) costs
+        // 4 cycles on the chain of the whole function, 8% at AVX2 on a Cascade Lake and on a Raptor Lake; this test
+        // is off the chain, one compare and a branch that only a tiny |x| takes.
+        constexpr double k_tiny = 0x1.0000000000001p-54;
+        if (b.any_lt(ax, b.k(k_tiny))) r = b.select_lt(ax, b.k(k_tiny), b.mul(x, b.k(0x1.c5bf891b4ef6bp-1)), r);
         if (b.any_lt(t, b.k(R::erf_u_min))) r = b.select_lt(t, b.k(R::erf_u_min), erfinv_wide_core<B>(b, x), r);
         return r;
     }
@@ -1991,8 +1973,7 @@ namespace math::kernels {
     /// under 0.9 below tan(pi/8)), NaN gives NaN, atan(+-inf) is +-pi/2 and atan(+-0) is +-0. The error is that of the
     /// quotient u, rounded twice (the denominator and the division), and of pi/4 as one double.
     ///
-    /// One quotient (`quotient`: a division, or on AVX-512 the refined reciprocal estimate, which is not the same
-    /// last bit) reduces |x| to u in [-tan(pi/8), tan(pi/8)] and an angle B, atan|x| = B + atan(u):
+    /// One division reduces |x| to u in [-tan(pi/8), tan(pi/8)] and an angle B, atan|x| = B + atan(u):
     ///     |x| <= tan(pi/8)                u = |x|,              B = 0
     ///     tan(pi/8) < |x| <= tan(3pi/8)   u = (|x| - 1)/(|x| + 1),  B = pi/4
     ///     |x| > tan(3pi/8)                u = -1/|x|,           B = pi/2
@@ -2011,7 +1992,7 @@ namespace math::kernels {
         const auto ax  = b.min(b.k(std::numeric_limits<double>::max()), absx);
         const auto gamma = b.select_lt(b.k(A::tanpi8), absx, one, b.k(0.0));
         const auto alpha = b.select_lt(b.k(A::tan3pi8), absx, b.k(0.0), one);
-        const auto u = quotient<B>(b, b.fma(ax, alpha, b.neg(gamma)), b.fma(ax, gamma, alpha));
+        const auto u = b.div(b.fma(ax, alpha, b.neg(gamma)), b.fma(ax, gamma, alpha));
         const auto z = b.mul(u, u);
         // P by pairs of coefficients (`horner_pairs`): five fmas in the chain after the division instead of nine, which
         // a Cascade Lake Xeon feels at both widths (the scheduler cannot overlap a chain this long with the next
@@ -2028,13 +2009,18 @@ namespace math::kernels {
     /// `z` comes from one `min`: x^2 < 1/4 <= (1 - |x|)/2 below 1/2, the other way above (the doubles around 1/2
     /// included), so there is no select for it; 1 - |x| is exact above 1/2. `zp` = z P(z). `big` is |x| >= 1/2.
     /// Outside [-1, 1] and for NaN the square root of z < 0 or NaN makes `y0` a NaN, so no case is needed for them.
-    template<ArithBackend B>
+    ///
+    /// The polynomial is evaluated in pairs of coefficients (`Pairs`: asin) or by Horner's rule (acos). Pairs halve the
+    /// chain of fmas and cost a product, a broadcast of a constant and a register copy more; asin gained 5% from it on
+    /// Intel and AMD servers, acos, whose epilogue is longer and whose 16 ymm registers are fewer, lost: its loop
+    /// at AVX2 had the extra broadcasts and copies and 51 instructions where Horner's has 46.
+    template<bool Pairs, ArithBackend B>
     VX_INLINE void asin_parts(B b, typename B::val ax, typename B::val& y0, typename B::val& zp) {
         namespace A = poly::asin_;
         const auto half = b.k(0.5);
         const auto t = b.fma(b.k(-0.5), ax, half);                    // (1 - |x|) / 2
         const auto z = b.min(b.mul(ax, ax), t);
-        const auto p = horner_pairs<B>(b, z, b.mul(z, z), A::P);        // pairs: the chain of Horner's rule is 11 fmas
+        const auto p = Pairs ? horner_pairs<B>(b, z, b.mul(z, z), A::P) : horner<B>(b, z, A::P);
         zp = b.mul(z, p);
         y0 = b.select_lt(ax, half, ax, b.mul(b.k(-2.0), b.sqrt(t)));
     }
@@ -2050,7 +2036,7 @@ namespace math::kernels {
         namespace A = poly::asin_;
         const auto ax = b.abs(x);
         typename B::val y0, zp;
-        asin_parts<B>(b, ax, y0, zp);
+        asin_parts<true, B>(b, ax, y0, zp);
         const auto base = b.select_lt(ax, b.k(0.5), b.k(0.0), b.k(A::pio2_hi));
         return b.copysign(b.fma(y0, zp, b.add(y0, base)), x);
     }
@@ -2063,7 +2049,7 @@ namespace math::kernels {
         namespace A = poly::asin_;
         const auto ax = b.abs(x);
         typename B::val y0, zp;
-        asin_parts<B>(b, ax, y0, zp);
+        asin_parts<false, B>(b, ax, y0, zp);
         // y1 = -sgn(x) y0: -x below 1/2, +-2 sqrt(...) with the sign of x above (y0 = -2 sqrt(...) there).
         const auto y1 = b.select_lt(ax, b.k(0.5), b.neg(x), b.copysign(y0, x));
         const auto up = b.select_lt(x, b.k(0.0), b.k(A::pi_hi), b.k(0.0));

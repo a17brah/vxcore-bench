@@ -41,7 +41,6 @@ inline constexpr std::size_t lanes_of<Batch<double, Abi>> = Batch<double, Abi>::
 [[nodiscard]] VX_INLINE constexpr double max(double a, double b) noexcept { return a > b ? a : b; }
 [[nodiscard]] VX_INLINE constexpr double abs(double a) noexcept { return detail::ScalarPrims::abs(a); }
 [[nodiscard]] VX_INLINE double sqrt(double a) noexcept { return detail::ScalarPrims::sqrt(a); }
-[[nodiscard]] VX_INLINE double recip_estimate(double a) noexcept { return detail::ScalarPrims::recip_estimate(a); }
 [[nodiscard]] VX_INLINE double floor(double a) noexcept { return detail::ScalarPrims::floor(a); }
 [[nodiscard]] VX_INLINE double ceil(double a) noexcept { return detail::ScalarPrims::ceil(a); }
 [[nodiscard]] VX_INLINE double trunc(double a) noexcept { return detail::ScalarPrims::trunc(a); }
