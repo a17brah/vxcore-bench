@@ -44,6 +44,7 @@ namespace math::kernels {
         template<class V> [[nodiscard]] VX_INLINE V floor_of(const V& a) noexcept { return floor(a); }
         template<class V> [[nodiscard]] VX_INLINE V copysign_of(const V& m, const V& s) noexcept { return copysign(m, s); }
         template<class V> [[nodiscard]] VX_INLINE V fma_of(const V& a, const V& b, const V& c) noexcept { return fma(a, b, c); }
+        template<class V> [[nodiscard]] VX_INLINE V fnma_of(const V& a, const V& b, const V& c) noexcept { return fnma(a, b, c); }
         template<class V> [[nodiscard]] VX_INLINE V min_of(const V& a, const V& b) noexcept { return min(a, b); }
         template<class V> [[nodiscard]] VX_INLINE V max_of(const V& a, const V& b) noexcept { return max(a, b); }
     } // namespace fwd
@@ -110,8 +111,16 @@ namespace math::kernels {
         VX_INLINE static V abs(const V& a) noexcept { return fwd::abs_of(a); }
         VX_INLINE static V sqrt(const V& a) noexcept { return fwd::sqrt_of(a); }
         VX_INLINE static V floor(const V& a) noexcept { return fwd::floor_of(a); }
-        VX_INLINE static V copysign(const V& m, const V& s) noexcept { return fwd::copysign_of(m, s); }
+        VX_INLINE static V copysign(const V& m, const V& s) noexcept {
+#if VX_HAS_AVX512
+            if constexpr (zmm) return copysign_zmm(m, s);
+            else
+#endif
+                return fwd::copysign_of(m, s);
+        }
         VX_INLINE static V fma(const V& a, const V& b, const V& c) noexcept { return fwd::fma_of(a, b, c); }
+        /// `c - a b` with one rounding (`vfnmadd`): the product is negated exactly.
+        VX_INLINE static V fnma(const V& a, const V& b, const V& c) noexcept { return fwd::fnma_of(a, b, c); }
         /// The x86 `vminpd` / `vmaxpd`: `a < b ? a : b` and `a > b ? a : b`, so a NaN in either operand gives `b`.
         VX_INLINE static V min(const V& a, const V& b) noexcept { return fwd::min_of(a, b); }
         VX_INLINE static V max(const V& a, const V& b) noexcept { return fwd::max_of(a, b); }
@@ -198,6 +207,31 @@ namespace math::kernels {
             } else {
                 static_assert(std::is_same_v<Abi, abi::Avx512>);
                 return V::from_register(_mm512_getexp_pd(x.data));
+            }
+        }
+        /// `copysign` in one `vpternlogq` (the generic form takes an `and` besides: GCC does not merge the three operations).
+        VX_INLINE static V copysign_zmm(const V& m, const V& s) noexcept {
+            if constexpr (abi::is_pair_v<Abi>) {
+                using H = BatchOps<typename Abi::half>;
+                return join(H::copysign_zmm(low_half(m), low_half(s)), H::copysign_zmm(high_half(m), high_half(s)));
+            } else {
+                static_assert(std::is_same_v<Abi, abi::Avx512>);
+                const __m512i sign = _mm512_castpd_si512(_mm512_set1_pd(-0.0));
+                return V::from_register(_mm512_castsi512_pd(_mm512_ternarylogic_epi64(
+                        sign, _mm512_castpd_si512(s.data), _mm512_castpd_si512(m.data), 0xCA)));   // sign ? s : m
+            }
+        }
+        /// `1 / sqrt(x)` to 14 bits (`vrsqrt14pd`, relative error below 2^-14): +inf for +0, NaN for a negative x (and for NaN),
+        /// +0 for +inf. The start of the Goldschmidt steps of `neg2_sqrt` (cores.hpp), for the loops where the zmm square root
+        /// (18 cycles of the divider on Granite Rapids, against 2 for this) is the bottleneck. Intel and AMD return different
+        /// 14-bit values: a caller may rely on the bound of the error only.
+        VX_INLINE static V rsqrt14(const V& x) noexcept {
+            if constexpr (abi::is_pair_v<Abi>) {
+                using H = BatchOps<typename Abi::half>;
+                return join(H::rsqrt14(low_half(x)), H::rsqrt14(high_half(x)));
+            } else {
+                static_assert(std::is_same_v<Abi, abi::Avx512>);
+                return V::from_register(_mm512_rsqrt14_pd(x.data));
             }
         }
         /// `-|x|`: the sign bit set, one `vpor`; NaN stays NaN.
@@ -446,6 +480,7 @@ namespace math::kernels {
         VX_INLINE static U iadd(const U& a, const U& b) noexcept { return a + b; }
         VX_INLINE static U isub(const U& a, const U& b) noexcept { return a - b; }
         VX_INLINE static U iand(const U& a, const U& b) noexcept { return a & b; }
+        VX_INLINE static U ior(const U& a, const U& b) noexcept { return a | b; }
         VX_INLINE static U ishl(const U& a, int s) noexcept { return a << s; }
         VX_INLINE static U ishr(const U& a, int s) noexcept { return a >> s; }
         /// `a < b ? t : f` on bits.

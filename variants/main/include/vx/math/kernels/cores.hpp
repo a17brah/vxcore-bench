@@ -105,6 +105,7 @@ namespace math::kernels {
         { b.iadd(b.to_bits(v), b.to_bits(v)) } -> std::same_as<typename B::bits>;
         { b.isub(b.to_bits(v), b.to_bits(v)) } -> std::same_as<typename B::bits>;
         { b.iand(b.to_bits(v), b.to_bits(v)) } -> std::same_as<typename B::bits>;
+        { b.ior(b.to_bits(v), b.to_bits(v)) } -> std::same_as<typename B::bits>;
         { b.ishl(b.to_bits(v), 1) } -> std::same_as<typename B::bits>;
         { b.ishr(b.to_bits(v), 1) } -> std::same_as<typename B::bits>;
         { b.select_bits_lt(v, v, b.to_bits(v), b.to_bits(v)) } -> std::same_as<typename B::bits>;
@@ -1127,14 +1128,16 @@ namespace math::kernels {
     template<ArithBackend B>
     VX_INLINE typename B::val expm1_reduced(B b, typename B::val x) {
         namespace E = poly::expfam;
-        const auto shift = b.k(0x1.8p52);
-        const auto z = b.fma(x, b.k(0x1.71547652b82fep0), shift);       // round(x / ln2) in the low bits
+        // The shift is 1.5 2^52 + 1023, so that the low bits of z are n + 1023, the exponent field of 2^n (the mantissa
+        // field is 2^51 + 1023 + n: its low twelve bits are 1023 + n, in [0, 2047] for |x| <= 709): 2^n is one shift.
+        const auto shift = b.k(0x1.8p52 + 1023.0);
+        const auto z = b.fma(x, b.k(0x1.71547652b82fep0), shift);       // round(x / ln2) + 1023 in the low bits
         const auto n = b.sub(z, shift);
         auto f = b.fma(n, b.k(-0x1.62e42fefa39efp-1), x);               // exact while |n| < 2^11: ln2_hi has 53 bits
         f = b.fma(n, b.k(-0x1.abc9e3b39803fp-56), f);
         const auto f2 = b.mul(f, f);
         const auto p  = b.fma(f2, horner_pairs<B>(b, f, f2, E::expm1_q), f);        // e^f - 1
-        const auto t = b.from_bits(b.iadd(b.ishl(b.to_bits(z), 52), kbits<0x3FF0000000000000ULL>(b)));   // 2^n
+        const auto t = b.from_bits(b.ishl(b.to_bits(z), 52));           // 2^n (2^-1023 comes out as 0)
         return b.fma(p, t, b.sub(t, b.k(1.0)));
     }
 
@@ -1173,8 +1176,10 @@ namespace math::kernels {
         const auto ax = b.abs(x);
         if (b.any_lt(b.k(709.0), ax))
             out = b.select_lt(b.k(709.0), ax, b.select_lt(b.k(0.0), x, exp_core<B>(b, x), b.k(-1.0)), out);
-        // The sum of a zero f and a zero product is +0 for x = -0: the sign of x is that of the result everywhere else.
-        return b.copysign(out, x);
+        // The sum of a zero f and a zero product is +0 for x = -0: the sign of x is that of the result everywhere else
+        // (e^x - 1 is negative for x < 0 and positive for x > 0), so the sign bit of x is or-ed in (two operations at AVX2
+        // where `copysign` takes three).
+        return b.from_bits(b.ior(b.to_bits(out), b.iand(b.to_bits(x), kbits<0x8000000000000000ULL>(b))));
     }
 
     /// The repairs of the lanes where u = 1 + x is not a finite positive number: x = -1 gives -inf, x < -1 NaN, x = +inf
@@ -2219,11 +2224,22 @@ namespace math::kernels {
     /// (trig_fast_coeffs.hpp, 0.02 x 2^-53 relative to the result; the coefficients are chosen so that sin_poly(fl(pi/2))
     /// is exactly 1, which makes cos(0) exactly 1). The product form keeps the sign of a zero d, which d + d s U(s) would
     /// lose.
-    template<ArithBackend B, class P>
+    ///
+    /// The polynomial runs in pairs of coefficients (`Pairs`, `horner_pairs_k`: a chain of fmas half as long, one product
+    /// more) or by Horner's rule; both give 0.02 x 2^-53 of polynomial error and the same value at fl(pi/2) (cos(0) = 1),
+    /// and differ in the last bits of the sum. CI (2026-12-18, vxcore-bench, 20 jobs): Horner for sin on AVX-512 took Intel
+    /// from -1 to +16 and Zen 4/5 from +3 to +17 (20 operations against 21; ULP 2.07 against 2.44), and was neutral to
+    /// +3 at AVX2 (sin Intel +10 -> +13, Zen 4/5 +14 -> +14, cos Intel +5 -> +8). So sin and the AVX2 cos use Horner; the
+    /// AVX-512 cos keeps pairs (its `fma_rz` arm was tuned with them).
+    template<bool Pairs, ArithBackend B, class P>
     VX_INLINE typename B::val sin_poly(B b, const P& kp, typename B::val d, typename B::val s) {
         namespace K = trig_k;
-        const auto w = b.fma(s, horner_pairs_k<K::sin_u, 8>(b, kp, s, b.mul(s, s)), kp(K::one));
-        return b.mul(d, w);
+        typename B::val u;
+        if constexpr (Pairs)
+            u = horner_pairs_k<K::sin_u, 8>(b, kp, s, b.mul(s, s));
+        else
+            u = horner_k<K::sin_u, 8>(b, kp, s);
+        return b.mul(d, b.fma(s, u, kp(K::one)));
     }
 
     /// The fast arm of `sin_core`: right for |x| < `k_trig_fast_limit` in every lane, meaningless beyond.
@@ -2236,7 +2252,7 @@ namespace math::kernels {
         const auto q     = b.sub(z, shift);
         typename B::val s;
         const auto d = flip_by_parity<B>(b, reduce_pi_k<K::pi>(b, kp, x, q, s), b.to_bits(z));   // (-1)^q d: the sign applies to d, not to the product
-        return sin_poly<B>(b, kp, d, s);
+        return sin_poly<false>(b, kp, d, s);
     }
     /// sin of a vector with a lane at or beyond `k_trig_fast_limit`, out of line (and cold) so that the loop of a caller holds
     /// the fast arm alone: with the arm for the large arguments inline, GCC keeps the constants and the copies of x of both
@@ -2283,14 +2299,14 @@ namespace math::kernels {
             const auto z   = b.fma_rz(nax, kp(K::neg_inv_pi), kp(K::two52));
             const auto m   = b.sub(z, kp(K::half_off));
             const auto e   = flip_by_parity<B>(b, reduce_pi_k<K::pi_pos>(b, kp, nax, m, s), b.to_bits(z));
-            return sin_poly<B>(b, kp, e, s);
+            return sin_poly<true>(b, kp, e, s);
         } else {
             const auto shift = kp(K::shift);
             const auto z = b.add(b.fma(x, kp(K::inv_pi), kp(K::half)), shift);
             const auto m = b.sub(z, shift);
             const auto q = b.fma(m, kp(K::two), kp(K::minus_one));          // 2m - 1: an odd number of half turns
             const auto d = flip_by_parity<B>(b, reduce_pi_k<K::pi_half>(b, kp, x, q, s), b.to_bits(z));
-            return sin_poly<B>(b, kp, d, s);
+            return sin_poly<false>(b, kp, d, s);
         }
     }
     /// `sin_wide` for the cosine.
@@ -2411,6 +2427,23 @@ namespace math::kernels {
         namespace A = poly::atan_;
         const auto one = b.k(1.0);
         const auto absx = b.abs(x);
+        if constexpr (B::zmm) {
+            // The three cases written as selects of the operands themselves, each of which is one masked operation at AVX-512
+            // (`vsubpd {k}`, `vaddpd {k}`, `vmovapd {k}`): no flags alpha and gamma, no product by them, no clamp of |x|
+            // (an infinity gives the quotient -1 / inf = -0 in the last case), no sum for the angle (a masked add of pi/4 or
+            // pi/2 to atan(u)). The same values as the general form below.
+            const auto num = b.select_lt(b.k(A::tan3pi8), absx, b.k(-1.0),
+                                         b.select_lt(b.k(A::tanpi8), absx, b.sub(absx, one), absx));
+            const auto den = b.select_lt(b.k(A::tan3pi8), absx, absx,
+                                         b.select_lt(b.k(A::tanpi8), absx, b.add(absx, one), one));
+            const auto u = b.div(num, den);
+            const auto z = b.mul(u, u);
+            const auto p = horner_pairs<B>(b, z, b.mul(z, z), A::P);
+            const auto t = b.fma(b.mul(u, z), p, u);
+            const auto s = b.select_lt(b.k(A::tan3pi8), absx, b.add(t, b.k(2.0 * A::pi4_hi)),
+                                       b.select_lt(b.k(A::tanpi8), absx, b.add(t, b.k(A::pi4_hi)), t));
+            return b.copysign(s, x);
+        }
         // NaN stays NaN (min takes its second operand); an infinity becomes DBL_MAX. The two tests read |x|, which
         // gives the same answer as the clamped value and is ready sooner.
         const auto ax  = b.min(b.k(std::numeric_limits<double>::max()), absx);
@@ -2426,23 +2459,66 @@ namespace math::kernels {
         const auto base = b.fma(b.sub(gamma, alpha), b.k(A::pi4_hi), b.k(A::pi4_hi));   // 0, pi/4 or pi/2, exactly
         return b.copysign(b.add(t, base), x);
     }
+    /// Whether the AVX-512 asin and acos take their square root from `vrsqrt14pd` (`neg2_sqrt`) or from `vsqrtpd`. The
+    /// owner has left it at `vsqrtpd` for now: CI (2026-12-18, vxcore-bench, 20 jobs, median margin against the faster of
+    /// SVML and libmvec) shows a trade between vendors, not a win.
+    ///
+    ///                    vsqrtpd (false)   rsqrt14 (true)
+    ///     asin  Intel         -1               +22 (+25 with the polynomial in pairs, as it is here)
+    ///     asin  Zen 4/5      +16 (+18)         -9 (-8)
+    ///     acos  Intel         +1               +20
+    ///     acos  Zen 4/5      +11 (+12)         -8
+    ///
+    /// Granite and Emerald Rapids are bound by the 18 cycles the divider takes for eight lanes (as much per element at
+    /// four), the Zen cores by their fma ports, which the five more operations load. One line each flips them: the polynomial
+    /// of asin is evaluated in pairs either way (with the root from `vrsqrt14pd` the pairs were 3 points better on Intel).
+    inline constexpr bool k_asin_rsqrt14 = false, k_acos_rsqrt14 = false;
+
+    /// `-2 sqrt(t)` for t in [0, 1/2] (NaN for a negative or NaN t), to within 0.6 ULP of the square root (correct rounding
+    /// is 0.5).
+    ///
+    /// With `Rsqrt` on AVX-512 (`B::zmm`) it is not `vsqrtpd`, which keeps the divider busy for 18 cycles a vector on Granite
+    /// Rapids (16 on Zen 4, 8 on Zen 5) while the fma ports idle, and which every library's asin and acos is bound by. It is
+    /// `vrsqrt14pd` and a Goldschmidt iteration with a last correction from the residual, nine operations on the fma
+    /// ports (see `k_asin_rsqrt14` for what CI measured). With r = 1/sqrt(t) (1 + rho), |rho| <= 2^-14: a = t r = sqrt(t) (1 + rho) and h = r/2 = 1/(2 sqrt t) (1 + rho);
+    /// d = 1/2 - a h is rho/2 (1 + ...); a1 = a (1 + d) and h1 = h (1 + d) are good to 1.5 rho^2 = 2^-27.4, the residual
+    /// e = t - a1^2 is exact to its rounding (`fnma` takes the whole product), and a2 = a1 + e h1 has the error 1.5 rho^2
+    /// times that of h1, 2^-55, and one rounding. t = 0 (x = +-1) would give r = inf and a = NaN: r is clamped to 2^500,
+    /// which gives 0 all the way through (a h = 0, d = 1/2, e = 0). The other widths keep `sqrt` (four lanes of it cost the
+    /// divider 9 cycles on Granite Rapids, as much per lane as eight do).
+    template<bool Rsqrt, ArithBackend B>
+    VX_INLINE typename B::val neg2_sqrt(B b, typename B::val t) {
+        if constexpr (B::zmm && Rsqrt) {
+            const auto r  = b.min(b.k(0x1p500), b.rsqrt14(t));      // a NaN (t < 0) stays one: min takes its second operand
+            const auto a  = b.mul(t, r);
+            const auto h  = b.mul(b.k(0.5), r);
+            const auto d  = b.fnma(a, h, b.k(0.5));
+            const auto a1 = b.fma(a, d, a);
+            const auto h1 = b.fma(h, d, h);
+            const auto e  = b.fnma(a1, a1, t);
+            return b.mul(b.k(-2.0), b.fma(e, h1, a1));
+        } else {
+            return b.mul(b.k(-2.0), b.sqrt(t));
+        }
+    }
+
     /// The two halves of asin and acos for |x| <= 1, with z in [0, 1/4] for both (poly::asin_, a degree-11 Remez fit
     /// of asin(s) = s + s z P(z)):
     ///     |x| <  1/2   z = x^2,           y0 = |x|                 asin|x| = y0 + y0 z P(z)
-    ///     |x| >= 1/2   z = (1 - |x|)/2,   y0 = -2 sqrt(z)          asin|x| = pi/2 + y0 + y0 z P(z)
+    ///     |x| >= 1/2   z = (1 - |x|)/2,   y0 = -2 sqrt(z) = `yu`   asin|x| = pi/2 + y0 + y0 z P(z)
     /// `z` comes from one `min`: x^2 < 1/4 <= (1 - |x|)/2 below 1/2, the other way above (the doubles around 1/2
-    /// included), so there is no select for it; 1 - |x| is exact above 1/2. `zp` = z P(z). `big` is |x| >= 1/2.
-    /// Outside [-1, 1] and for NaN the square root of z < 0 or NaN makes `y0` a NaN, so no case is needed for them.
+    /// included), so there is no select for it; 1 - |x| is exact above 1/2. `zp` = z P(z), and `yu` is the y0 of the upper
+    /// half in every lane (the caller selects). Outside [-1, 1] and for NaN the square root of z < 0 or NaN makes `yu` a
+    /// NaN, so no case is needed for them.
     ///
     /// The polynomial is evaluated in pairs of coefficients (`Pairs`: asin) or by Horner's rule (acos). Pairs halve the
     /// chain of fmas and cost a product, a broadcast of a constant and a register copy more; asin gained 5% from it on
     /// Intel and AMD servers, acos, whose epilogue is longer and whose 16 ymm registers are fewer, lost: its loop
     /// at AVX2 had the extra broadcasts and copies and 51 instructions where Horner's has 46.
-    template<bool Pairs, ArithBackend B>
-    VX_INLINE void asin_parts(B b, typename B::val ax, typename B::val& y0, typename B::val& zp) {
+    template<bool Pairs, bool Rsqrt, ArithBackend B>
+    VX_INLINE void asin_parts(B b, typename B::val ax, typename B::val& yu, typename B::val& zp) {
         namespace A = poly::asin_;
-        const auto half = b.k(0.5);
-        const auto t = b.fma(b.k(-0.5), ax, half);                    // (1 - |x|) / 2
+        const auto t = b.fma(b.k(-0.5), ax, b.k(0.5));                // (1 - |x|) / 2
         const auto z = b.min(b.mul(ax, ax), t);
         // Horner's rule as a plain loop, not `horner()`: in the benchmark's loop GCC 14 compiles acos 17% slower at AVX2
         // through the helper's fold expression (0.82 against 0.70 ns on Raptor Lake, the same on the CI servers).
@@ -2452,7 +2528,7 @@ namespace math::kernels {
         else
             for (std::size_t i = 1; i < std::size(A::P); ++i) p = b.fma(p, z, b.k(A::P[i]));
         zp = b.mul(z, p);
-        y0 = b.select_lt(ax, half, ax, b.mul(b.k(-2.0), b.sqrt(t)));
+        yu = neg2_sqrt<Rsqrt, B>(b, t);
     }
 
     /// asin(x), max error 2.5 ULP (|x| in [0.75, 1], where pi/2 as one double, the square root and the sum before the
@@ -2465,10 +2541,19 @@ namespace math::kernels {
     VX_INLINE typename B::val asin_core(B b, typename B::val x) {
         namespace A = poly::asin_;
         const auto ax = b.abs(x);
-        typename B::val y0, zp;
-        asin_parts<true, B>(b, ax, y0, zp);
-        const auto base = b.select_lt(ax, b.k(0.5), b.k(0.0), b.k(A::pio2_hi));
-        return b.copysign(b.fma(y0, zp, b.add(y0, base)), x);
+        const auto half = b.k(0.5);
+        typename B::val yu, zp;
+        asin_parts<true, k_asin_rsqrt14, B>(b, ax, yu, zp);
+        if constexpr (B::zmm) {
+            // The sum is selected whole (one masked vaddpd where `y0 + base` took a blend and an add).
+            const auto y0 = b.select_lt(half, ax, yu, ax);
+            const auto s  = b.select_lt(half, ax, b.add(yu, b.k(A::pio2_hi)), ax);
+            return b.copysign(b.fma(y0, zp, s), x);
+        } else {
+            const auto y0   = b.select_lt(ax, half, ax, yu);
+            const auto base = b.select_lt(ax, half, b.k(0.0), b.k(A::pio2_hi));
+            return b.copysign(b.fma(y0, zp, b.add(y0, base)), x);
+        }
     }
 
     /// acos(x), max error 1.5 ULP. NaN outside [-1, 1]; acos(1) = +0, acos(-1) = pi. With q = asin(|x|) or
@@ -2478,13 +2563,22 @@ namespace math::kernels {
     VX_INLINE typename B::val acos_core(B b, typename B::val x) {
         namespace A = poly::asin_;
         const auto ax = b.abs(x);
-        typename B::val y0, zp;
-        asin_parts<false, B>(b, ax, y0, zp);
-        // y1 = -sgn(x) y0: -x below 1/2, +-2 sqrt(...) with the sign of x above (y0 = -2 sqrt(...) there).
-        const auto y1 = b.select_lt(ax, b.k(0.5), b.neg(x), b.copysign(y0, x));
-        const auto up = b.select_lt(x, b.k(0.0), b.k(A::pi_hi), b.k(0.0));
-        const auto base = b.select_lt(ax, b.k(0.5), b.k(A::pio2_hi), up);
-        return b.fma(y1, zp, b.add(y1, base));
+        const auto half = b.k(0.5);
+        typename B::val yu, zp;
+        asin_parts<false, k_acos_rsqrt14, B>(b, ax, yu, zp);
+        // y1 = -sgn(x) y0: -x below 1/2, +-2 sqrt(...) with the sign of x above (yu = -2 sqrt(...)).
+        const auto y1 = b.select_lt(ax, half, b.neg(x), b.copysign(yu, x));
+        if constexpr (B::zmm) {
+            // Two masked additions (a select whose true arm is the sum is one `vaddpd` under a mask) in place of the
+            // selects of the base and the sum: pi where x < 0, then pi/2 where |x| < 1/2 (which replaces it there).
+            const auto s1 = b.select_lt(x, b.k(0.0), b.add(y1, b.k(A::pi_hi)), y1);
+            const auto s  = b.select_lt(ax, half, b.add(y1, b.k(A::pio2_hi)), s1);
+            return b.fma(y1, zp, s);
+        } else {
+            const auto up = b.select_lt(x, b.k(0.0), b.k(A::pi_hi), b.k(0.0));
+            const auto base = b.select_lt(ax, half, b.k(A::pio2_hi), up);
+            return b.fma(y1, zp, b.add(y1, base));
+        }
     }
 
 } // namespace math::kernels
