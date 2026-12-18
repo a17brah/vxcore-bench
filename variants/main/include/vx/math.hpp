@@ -5,11 +5,16 @@
 ///     vx::Batch<double> y = vx::math::exp(x);
 ///     double            z = vx::math::exp(1.5);
 ///
-/// Every overload runs the same kernel (`vx/math/kernels/cores.hpp`): a `double` gets the bits that any lane of any
-/// batch gets, on every target. Nothing here calls the C library.
+/// Every overload runs the same kernel (`vx/math/kernels/cores.hpp`): a `double` and a lane of a batch of any width give the
+/// same accuracy band, not always the same bits (AGENTS.md, "What is reproducible"): two widths may differ by a few ULP
+/// (up to 7), and the special values (NaN, infinities, signed zeros, the exact cases of C) agree exactly. What always holds
+/// is that the same ABI gives the same bits on every run, and that a lane's result does not depend on its neighbours.
+/// Nothing here calls the C library.
 ///
-/// Each function has one form. Accuracy and domains are measured, not promised here: see tests/vx/test_math.cpp (the
-/// accuracy table of `Math.AccuracyAgainstTheCLibraryInLongDouble`) and `tools/dev.sh scan`.
+/// Each function has one algorithm; `exp2` and `cos` have a shorter form of it on AVX-512 (`BatchOps::zmm`: `vreducepd`,
+/// `vpermi2pd`, `vscalefpd`, a round-toward-zero `fma`), within the same band. Accuracy and domains are measured, not
+/// promised here: see tests/vx/test_math.cpp (the accuracy table of `Math.AccuracyAgainstTheCLibraryInLongDouble`) and
+/// `tools/dev.sh scan`.
 ///
 /// For whole arrays use the kernels of `vx/array.hpp`, which pick the best target at run time.
 

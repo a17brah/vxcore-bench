@@ -14,10 +14,11 @@ g++-14 -O2 -std=c++20 -static -march=x86-64-v4 -DW=8 "$root/bench/op_costs.cpp" 
 for v in $variants; do
     d=$root/variants/$v
     o=$root/out/$v
+    extra=$(cat "$d/CXXFLAGS" 2>/dev/null || true)   # optional per-variant compile flags
     mkdir -p "$o"
     for w in 4 8; do
         m=$([ $w = 4 ] && echo x86-64-v3 || echo x86-64-v4)
-        g++-14 -std=c++23 -O2 -march=$m -ffp-contract=off -DW=$w -I"$d/include" -I"$d/testhdr" -I"$SI" \
+        g++-14 -std=c++23 -O2 -march=$m -ffp-contract=off $extra -DW=$w -I"$d/include" -I"$d/testhdr" -I"$SI" \
             "$root/bench/compare.cpp" -o "$o/bench_w$w" -L"$L" -Wl,-rpath,"$L" -lsvml -lirc -lintlc -lmvec -lm
     done
     echo "built $v"

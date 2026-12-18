@@ -48,6 +48,18 @@ namespace math::kernels {
         template<class V> [[nodiscard]] VX_INLINE V max_of(const V& a, const V& b) noexcept { return max(a, b); }
     } // namespace fwd
 
+    /// `abi::Avx512` and the `Pair`s of it, in a file compiled for AVX-512: the ABIs that have the 512-bit operations of
+    /// `BatchOps` (`reduce16`, `lookup16`, `nabs`, `fma_rz`, `scale_floor`). A `Pair` runs each half through them, so that it
+    /// gives the bits of its half.
+    template<class Abi>
+    inline constexpr bool zmm_abi_v = false;
+#if VX_HAS_AVX512
+    template<>
+    inline constexpr bool zmm_abi_v<abi::Avx512> = true;
+#endif
+    template<class Half>
+    inline constexpr bool zmm_abi_v<abi::Pair<Half>> = zmm_abi_v<Half>;
+
     template<class Abi>
     struct BatchOps {
         using V = Batch<double, Abi>;
@@ -55,6 +67,25 @@ namespace math::kernels {
         using val = V;
 
         VX_INLINE static V k(double c) noexcept { return V(c); }
+
+        /// Whether `pool` reads rows from memory: on `abi::Avx2` only (a row has four copies; a `Pair` of it takes the scalars).
+        static constexpr bool pooled = std::is_same_v<Abi, abi::Avx2>;
+        template<std::size_t N>
+        struct PoolView {
+            const ConstPool<N>* p;
+            VX_INLINE V operator()(std::size_t i) const noexcept {
+                if constexpr (pooled) return V::load(p->w[i]);
+                else return V(p->s[i]);
+            }
+        };
+        /// The constants of `c`, see `ConstPool`. Called once per kernel: the pointer is hidden from the compiler here, and
+        /// every constant afterwards is `[pointer + 32 i]`.
+        template<std::size_t N>
+        VX_INLINE static PoolView<N> pool(const ConstPool<N>& c) noexcept {
+            const ConstPool<N>* p = &c;
+            if constexpr (pooled) asm("" : "+r"(p));
+            return PoolView<N>{p};
+        }
         VX_INLINE static V mul(const V& a, const V& b) noexcept { return a * b; }
         VX_INLINE static V add(const V& a, const V& b) noexcept { return a + b; }
         VX_INLINE static V sub(const V& a, const V& b) noexcept { return a - b; }
@@ -99,11 +130,86 @@ namespace math::kernels {
                 return v * pow2(n);
         }
 
+        /// Whether the 512-bit operations below exist: `Abi` is `abi::Avx512`, or a `Pair` of it (each half goes through the
+        /// operation, so a `Pair` gives the bits of `Avx512`), and the file is compiled for v4. A core that has a shorter form on
+        /// AVX-512 tests this in an `if constexpr`; everything it computes there stays inside the accuracy of the function (not
+        /// the bits of the other widths), see `exp2_zmm` and `cos_fast`.
+        static constexpr bool zmm = zmm_abi_v<Abi>;
+
+#if VX_HAS_AVX512
+        /// `x - round(16 x) / 16` (ties to even), in [-1/32, 1/32], exact: `vreducepd` at four fraction bits. +-inf gives 0
+        /// (so that `exp2_zmm` is 2^k for it), NaN gives NaN, and a tiny `x` of either sign gives `x`.
+        VX_INLINE static V reduce16(const V& x) noexcept {
+            if constexpr (abi::is_pair_v<Abi>) {
+                using H = BatchOps<typename Abi::half>;
+                return join(H::reduce16(low_half(x)), H::reduce16(high_half(x)));
+            } else {
+                static_assert(std::is_same_v<Abi, abi::Avx512>);
+                return V::from_register(_mm512_reduce_pd(x.data, 0x40));
+            }
+        }
+        /// `table[i & 15]` for a table of sixteen doubles, read from two registers (`vpermi2pd`, which looks at the low four
+        /// bits of every index); an exact selection.
+        VX_INLINE static V lookup16(const double* table, const U& i) noexcept {
+            if constexpr (abi::is_pair_v<Abi>) {
+                using H = BatchOps<typename Abi::half>;
+                return join(H::lookup16(table, low_half(i)), H::lookup16(table, high_half(i)));
+            } else {
+                static_assert(std::is_same_v<Abi, abi::Avx512>);
+                return V::from_register(_mm512_permutex2var_pd(_mm512_loadu_pd(table), i.data, _mm512_loadu_pd(table + 8)));
+            }
+        }
+        /// `-|x|`: the sign bit set, one `vpor`; NaN stays NaN.
+        VX_INLINE static V nabs(const V& x) noexcept {
+            static_assert(zmm);
+            return bit_cast<double>(bit_cast<std::uint64_t>(x) | U(0x8000000000000000ULL));
+        }
+        /// `a b + c` with its one rounding toward zero (`vfmadd {rz-sae}`). With a positive sum in [2^52, 2^53) (an
+        /// ulp of 1) it is the floor of the sum: the integer part of `a b` plus the integer in `c`.
+        VX_INLINE static V fma_rz(const V& a, const V& b, const V& c) noexcept {
+            if constexpr (abi::is_pair_v<Abi>) {
+                using H = BatchOps<typename Abi::half>;
+                return join(H::fma_rz(low_half(a), low_half(b), low_half(c)), H::fma_rz(high_half(a), high_half(b), high_half(c)));
+            } else {
+                static_assert(std::is_same_v<Abi, abi::Avx512>);
+                return V::from_register(_mm512_fmadd_round_pd(a.data, b.data, c.data, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
+            }
+        }
+        /// `v * 2^floor(x)` in one `vscalefpd`, rounded once: overflow gives +inf and underflow rounds gradually to 0 (the
+        /// result is correct whatever `x` is: +inf gives +inf, -inf gives 0, NaN gives NaN, a NaN `v` gives NaN).
+        VX_INLINE static V scale_floor(const V& v, const V& x) noexcept {
+            if constexpr (abi::is_pair_v<Abi>) {
+                using H = BatchOps<typename Abi::half>;
+                return join(H::scale_floor(low_half(v), low_half(x)), H::scale_floor(high_half(v), high_half(x)));
+            } else {
+                static_assert(std::is_same_v<Abi, abi::Avx512>);
+                return V::from_register(_mm512_scalef_pd(v.data, x.data));
+            }
+        }
+#endif
+
         /// `bits` has its sign bit set ? t : f. The sign bit as the selector saves the compare and the conversion of
         /// a flag to 0.0 or 2.0 where a kernel already holds the bits (the parity of an integer in the low bit,
         /// shifted to bit 63).
         VX_INLINE static V select_sign(const U& bits, const V& t, const V& f) noexcept {
             return select(bit_cast<std::int64_t>(bits) < Batch<std::int64_t, Abi>(0), t, f);
+        }
+
+        /// `first = select_sign(odd, b, a)` and `second = select_sign(odd, a, b)`: the two operands swapped in the lanes where
+        /// the sign bit of `odd` is set. On `Avx2` this is an xor, an and under the mask and two xors, four simple operations,
+        /// where two `vblendvpd` are three micro-operations each on Golden Cove (tan: 3 to 4 percent faster there, neutral on
+        /// Zen 4 and 5). Elsewhere a blend is one operation (a mask register on AVX-512), so the two selects stay.
+        VX_INLINE static void swap_sign(const U& odd, const V& a, const V& b, V& first, V& second) noexcept {
+            if constexpr (!std::is_same_v<Abi, abi::Avx2>) {
+                first  = select_sign(odd, b, a);
+                second = select_sign(odd, a, b);
+            } else {
+                const U m  = select(bit_cast<std::int64_t>(odd) < Batch<std::int64_t, Abi>(0), U(0xFFFFFFFFFFFFFFFFULL), U(0));
+                const U ua = bit_cast<std::uint64_t>(a), ub = bit_cast<std::uint64_t>(b);
+                const U t  = (ua ^ ub) & m;
+                first      = bit_cast<double>(ua ^ t);
+                second     = bit_cast<double>(ub ^ t);
+            }
         }
 
         /// `x = m * 2^e` with `m` in [0.5, 1), for a positive normal `x`.

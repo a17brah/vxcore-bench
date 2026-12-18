@@ -44,10 +44,35 @@ VX_TARGET_BEGIN
 namespace math::kernels {
 
 
+    /// Constants of one kernel (or of a few that share them), as scalars and as rows of four copies. `B::pool(p)(i)` is
+    /// the constant `i` as a vector. On `abi::Avx2` the row is loaded from memory through a pointer the compiler cannot
+    /// see through, so that a constant is a memory operand of the instruction that uses it (`vfmadd231pd ymm, ymm,
+    /// [rax + 32 i]`): a splat that the compiler can see is always materialised as `vbroadcastsd ymm, m64`, an extra
+    /// instruction (and a register) for every constant, which costs a Cascade Lake about 14% of a sin. On the other ABIs
+    /// (a scalar, or 512 bits, where `{1to8}` is a memory operand already) it is the scalar `s[i]`, a plain constant.
+    /// The rows are packed (32 bytes each, two to a cache line): with a row per cache line the loads of a short kernel were
+    /// a few percent slower on Golden Cove and Zen 4 than the broadcasts they replace (more lines to touch, and more chances
+    /// that a load follows a store whose address agrees in the low twelve bits). A short kernel with few constants is still
+    /// faster with broadcasts on AVX2: `exp2` (nine constants) has none (CI, median margin over the faster of SVML and
+    /// libmvec: +38 with broadcasts against +36 with the pool on new Intel, +37 against +29 on Zen 4 and 5). For sin, cos,
+    /// tan, sinh and cosh the pool wins on every CPU measured: without it sin, cos and tan lose 10, 14 and 9 points on new
+    /// Intel, and sinh and cosh 13 and 15 points on Zen 4 and 5.
+    template<std::size_t N>
+    struct alignas(64) ConstPool {
+        alignas(32) double w[N][4] = {};
+        double s[N] = {};
+        constexpr explicit ConstPool(const double (&a)[N]) {
+            for (std::size_t i = 0; i < N; ++i) {
+                s[i] = a[i];
+                for (std::size_t j = 0; j < 4; ++j) w[i][j] = a[i];
+            }
+        }
+    };
+
     /// Arithmetic backend: a value type `val` plus primitive ops; `select_lt(a,b,t,f)` is branchless `(a<b)?t:f`.
     template<typename B>
     concept ArithBackend = requires(B b, typename B::val v, typename B::val& vref, double c,
-                                    const double* table) {
+                                    const double* table, const ConstPool<1>& pool_probe) {
         typename B::val;
         { b.k(c) }                  -> std::same_as<typename B::val>;
         { b.mul(v, v) }             -> std::same_as<typename B::val>;
@@ -70,6 +95,7 @@ namespace math::kernels {
         { b.lookup(table, v) }      -> std::same_as<typename B::val>;   // table[i] for an integer-valued i in [0, size)
         { b.any_lt(v, v) }          -> std::convertible_to<bool>;       // some lane has a < c (skips dead work only)
         b.frexp_parts(v, vref, vref);   // void: m in [0.5,1), e = exponent
+        b.swap_sign(b.to_bits(v), v, v, vref, vref);   // void: first = sign bit set ? b : a, second = the other
         // The bits of a double as a 64-bit unsigned integer (wrapping arithmetic, logical shifts).
         typename B::bits;
         { b.ku(std::uint64_t{}) }    -> std::same_as<typename B::bits>;
@@ -90,6 +116,8 @@ namespace math::kernels {
         { b.lookup8_bits(static_cast<const std::uint64_t*>(nullptr), b.to_bits(v)) } -> std::same_as<typename B::bits>;  // table[i & 7]: eight entries from registers, no gather
         // element j = table[row 2^1 + j] for the row in the low dword of the bits, limited to the last of 1 rows
         { b.template lookup_rows<2, 1u, 1>(table, b.to_bits(v)) } -> std::same_as<std::array<typename B::val, 2>>;
+        { b.pool(pool_probe)(std::size_t{}) } -> std::same_as<typename B::val>;   // constant i of a `ConstPool`, see there
+        { B::zmm } -> std::convertible_to<bool>;   // 512-bit operations exist (reduce16, lookup16, scale_floor, nabs, fma_rz), AVX-512 only
     };
 
     // `add(v, k(-c))` stands for `sub(v, k(c))` (bit-identical; the emitter has no constant-operand sub).
@@ -181,6 +209,25 @@ namespace math::kernels {
         }
         for (; i < N; i += 2)
             acc = b.fma(acc, x2, b.fma(b.k(c[i]), x, b.k(c[i + 1])));
+        return acc;
+    }
+
+    /// `horner` and `horner_pairs` over the rows [First, First + N) of a `ConstPool` view `kp` (`B::pool`): the same fmas in
+    /// the same order, so the same bits, with the coefficients read as the pool gives them.
+    template<std::size_t First, std::size_t N, ArithBackend B, class P>
+    VX_INLINE typename B::val horner_k(B b, const P& kp, typename B::val x) {
+        auto r = kp(First);
+        [&]<std::size_t... I>(std::index_sequence<I...>) { ((r = b.fma(r, x, kp(First + I + 1))), ...); }(
+                std::make_index_sequence<N - 1>{});
+        return r;
+    }
+    template<std::size_t First, std::size_t N, ArithBackend B, class P>
+    VX_INLINE typename B::val horner_pairs_k(B b, const P& kp, typename B::val x, typename B::val x2) {
+        constexpr std::size_t base = (N % 2 == 0) ? 2 : 1;      // coefficients taken before the pairs
+        auto acc = (N % 2 == 0) ? b.fma(kp(First), x, kp(First + 1)) : kp(First);
+        [&]<std::size_t... J>(std::index_sequence<J...>) {
+            ((acc = b.fma(acc, x2, b.fma(kp(First + base + 2 * J), x, kp(First + base + 2 * J + 1)))), ...);
+        }(std::make_index_sequence<(N - base) / 2>{});
         return acc;
     }
 
@@ -279,6 +326,65 @@ namespace math::kernels {
         return out;
     }
 
+    /// The fast arm of `exp2_core` (right for |x| <= 1022 in every lane; the parts `exp_beyond` needs are returned too).
+    template<ArithBackend B>
+    VX_INLINE typename B::val exp2_fast(B b, typename B::val x, typename B::val& y, typename B::bits& sbits, typename B::val& n) {
+        namespace E = poly::expfam;
+        const auto shift = b.k(0x1.8p49);                               // 1.5 2^52 / 8: the sum has an ulp of 1/8
+        const auto z     = b.add(x, shift);
+        const auto u     = b.to_bits(z);                                // 8 x rounded, in its low bits
+        n                = b.sub(z, shift);                             // exact: the multiple of 1/8 nearest to x
+        const auto r     = b.sub(x, n);                                 // exact, |r| <= 1/16
+        y                = b.mul(horner_pairs<B>(b, r, b.mul(r, r), E::exp2_g), r);        // 2^r - 1
+        sbits            = b.iadd(b.lookup8_bits(E::exp_table8, u), b.ishl(u, 49));
+        const auto s     = b.from_bits(sbits);                          // 2^n while |x| <= 1022
+        return b.fma(s, y, s);
+    }
+    /// 2^x of a vector with a lane beyond 1022, out of line and cold (see `sin_wide`).
+    template<ArithBackend B>
+    [[gnu::noinline, gnu::cold]] typename B::val exp2_wide(B b, typename B::val x, typename B::val ax) {
+        typename B::val y, n;
+        typename B::bits sbits;
+        const auto out = exp2_fast<B>(b, x, y, sbits, n);
+        return exp_beyond<B>(b, y, sbits, n, ax, 1022.0, 1280.0, out);
+    }
+
+    /// Row numbers of `exp2z_pool`, the constants of `exp2_zmm`: the rounding constant 1.5 2^48 (an ulp of 1/16), the six
+    /// coefficients of `exp2_g_v4` and 1/32.
+    namespace exp2z_k {
+        inline constexpr std::size_t shift = 0, g = 1, cell = 7, count = 8;
+    }
+    inline constexpr auto exp2z_pool = [] {
+        double a[exp2z_k::count] = {};
+        a[exp2z_k::shift] = 0x1.8p48;
+        for (std::size_t i = 0; i < 6; ++i) a[exp2z_k::g + i] = poly::expfam::exp2_g_v4[i];
+        a[exp2z_k::cell] = 0x1p-5;
+        return ConstPool<exp2z_k::count>(a);
+    }();
+
+    /// 2^x on AVX-512 (`B::zmm`), after SVML's `exp2` there: x = n/16 + r with n = round(16 x) and the remainder r = x - n/16,
+    /// |r| <= 1/32, from one `vreducepd` (exact); j = n mod 16 is the low four bits of x + 1.5 2^48; 2^(j/16) comes from a
+    /// table of sixteen doubles in two registers (`vpermi2pd`); 2^r = 1 + r g(r), g of degree 5 (0.1 x 2^-53), with the one
+    /// rounding in sc + (sc r) g; and 2^k, k = floor(n/16) = floor(x + 1/32) (the tie of the rounding goes the same way
+    /// on both sides), by `vscalefpd`, which also does the overflow (+inf), the gradual underflow and +0. So no lane takes a
+    /// different path and nothing is guarded: twelve vector operations, against twenty-one of the general form (the 8-entry
+    /// table of `exp2_fast`, an exponent that must fit the bits of the table entry and so a guard on |x| and a second
+    /// function). The table entry is rounded (up to 0.5 ULP) and so is the result of the `fma`, and `vscalefpd` rounds a
+    /// subnormal result once more: the error is that of the table plus one rounding, 1.07 ULP (measured, 1 000 000 points
+    /// per interval), where `exp2_fast` has 1.06 (1.02 in most of its range). +-inf, NaN, the integers (r = 0, 2^0 = 1) and a tiny x of either sign (r = x, the sum
+    /// 1 + x g rounds to 1) are exact, as in the general form. The two forms agree to 3 ULP, not to the bit.
+    template<ArithBackend B>
+    VX_INLINE typename B::val exp2_zmm(B b, typename B::val x) {
+        namespace E = poly::expfam;
+        namespace K = exp2z_k;
+        const auto kp = b.pool(exp2z_pool);
+        const auto r  = b.reduce16(x);
+        const auto t  = b.add(x, kp(K::shift));
+        const auto sc = b.lookup16(E::exp2_table16, b.to_bits(t));
+        const auto g  = horner_k<K::g, 6>(b, kp, r);
+        return b.scale_floor(b.fma(b.mul(sc, r), g, sc), b.add(x, kp(K::cell)));
+    }
+
     /// 2^x, max error 1.02 ULP (measured, 2 000 000 points per interval). Overflows to +inf from 1024, underflows
     /// gradually and is +0 below -1075; 2^x of an integer x is exact. NaN gives NaN.
     ///
@@ -291,20 +397,17 @@ namespace math::kernels {
     /// (one fma rounding, correct). Beyond, `exp_beyond`, behind `any_lt`.
     template<ArithBackend B>
     VX_INLINE typename B::val exp2_core(B b, typename B::val x) {
-        namespace E = poly::expfam;
-        const auto shift = b.k(0x1.8p49);                               // 1.5 2^52 / 8: the sum has an ulp of 1/8
-        const auto z     = b.add(x, shift);
-        const auto u     = b.to_bits(z);                                // 8 x rounded, in its low bits
-        const auto n     = b.sub(z, shift);                             // exact: the multiple of 1/8 nearest to x
-        const auto r     = b.sub(x, n);                                 // exact, |r| <= 1/16
-        const auto y     = b.mul(horner_pairs<B>(b, r, b.mul(r, r), E::exp2_g), r);       // 2^r - 1
-        const auto sbits = b.iadd(b.lookup8_bits(E::exp_table8, u), b.ishl(u, 49));
-        const auto s     = b.from_bits(sbits);                          // 2^n while |x| <= 1022
-        auto out = b.fma(s, y, s);
-        // NaN: |x| > 1022 fails and the arithmetic above already gave NaN.
-        const auto ax = b.abs(x);
-        if (b.any_lt(b.k(1022.0), ax)) out = exp_beyond<B>(b, y, sbits, n, ax, 1022.0, 1280.0, out);
-        return out;
+        if constexpr (B::zmm) {
+            return exp2_zmm<B>(b, x);
+        } else {
+            // NaN: |x| > 1022 fails and the arithmetic of the fast arm already gives NaN.
+            const auto ax = b.abs(x);
+            if (b.any_lt(b.k(1022.0), ax)) [[unlikely]]
+                return exp2_wide<B>(b, x, ax);
+            typename B::val y, n;
+            typename B::bits sbits;
+            return exp2_fast<B>(b, x, y, sbits, n);
+        }
     }
 
     /// One level of Estrin's scheme: the pairs v[2 i] + v[2 i + 1] x (an odd last element passes through).
@@ -855,6 +958,15 @@ namespace math::kernels {
         return pow_specials<B>(b, x, y, b.select_lt(b.k(0.5), ok, fast, wide));
     }
 
+    /// `pow_wide` behind a call, for `pow_core`'s rare arm. Inlined, the arm's local arrays (`gather_adjacent`) gave the
+    /// ordinary path a stack frame, a stack protector and spills of its constants on every vector, and it was the same
+    /// path for the lanes that need nothing of the arm. The values cross the call in registers, and the result is that
+    /// of `pow_wide` (the same operations).
+    template<ArithBackend B>
+    [[gnu::noinline, gnu::cold]] typename B::val pow_wide_call(B b, typename B::val x, typename B::val y) {
+        return pow_wide<B>(b, x, y);
+    }
+
     /// x^y, gradual underflow and overflow included: e^(y log x) from `pow_log` (hi, lo and the polynomial of the rest,
     /// 8 buckets), the product y log x as hi + el with the error of y hi from an fma (`pow_el`), `pow_exp` (8 entries) and
     /// the special cases of C (`pow_specials`). No gather and no table in memory: the three columns of the logarithm and the
@@ -887,7 +999,7 @@ namespace math::kernels {
         const auto okx  = b.iand(ax_, b.iadd(ax_, b.ku(1ULL << 53)));
         const auto okq  = b.isub(b.to_bits(pow_reach<B>(b, y, eh)), b.ku(std::bit_cast<std::uint64_t>(704.5)));
         const bool ordinary = b.all_bits_slt(b.iand(okx, okq), b.ku(0));
-        if (!ordinary) return pow_wide<B>(b, x, y);
+        if (!ordinary) [[unlikely]] return pow_wide_call<B>(b, x, y);
         return pow_exp<B>(b, eh, pow_el<B>(b, y, lh, eh, ll, l4, r3, pl));
     }
 
@@ -1052,32 +1164,89 @@ namespace math::kernels {
         exp_pair<B>(b, a, b.k(0.0), h, l, n);
         return scale_pow2<B>(b, b.add(h, l), b.sub(n, b.k(1.0)));
     }
-    /// sinh(x), max error 2.5 ULP (measured). Exactly odd; sinh(+-0) = +-0, overflows to +-inf from |x| = 710.48.
+    /// Row numbers of `hyp_pool`, the constants of sinh and cosh: 8/ln2, the rounding shift, -ln2/8 in two parts, the odd
+    /// part of the exp polynomial `exp_g` (6 rows), `sinh_small` (5), 1/4 and 704^2.
+    namespace hyp_k {
+        inline constexpr std::size_t inv_ln2_8 = 0, shift = 1, ln2_8 = 2, g = 4, small = 10, quarter = 15, limit2 = 16, count = 17;
+    }
+    inline constexpr auto hyp_pool = [] {
+        namespace E = poly::expfam;
+        double a[hyp_k::count] = {};
+        a[hyp_k::inv_ln2_8] = 0x1.71547652b82fep3;
+        a[hyp_k::shift]     = 0x1.8p52;
+        a[hyp_k::ln2_8]     = -0x1.62e42fefa39efp-4;
+        a[hyp_k::ln2_8 + 1] = -0x1.abc9e3b39803fp-59;
+        for (std::size_t i = 0; i < 6; ++i) a[hyp_k::g + i] = E::exp_g[i];
+        for (std::size_t i = 0; i < 5; ++i) a[hyp_k::small + i] = E::sinh_small[i];
+        a[hyp_k::quarter] = 0.25;
+        a[hyp_k::limit2]  = 704.0 * 704.0;
+        return ConstPool<hyp_k::count>(a);
+    }();
+
+    /// The two exponentials of cosh and sinh from one reduction, x = n ln2/8 + r, |r| <= ln2/16 (x signed): sp = 2^(n/8) / 2
+    /// and sm = 2^(-n/8) / 2 from two 8-entry tables of `expfam_coeffs.hpp` (the halves in the tables), and the polynomial
+    /// of `exp_core` split into its even and odd parts, e^r - 1 = r + r^2 (ge + r go) and e^-r - 1 = -r + r^2 (ge - r go).
+    /// Then e^x/2 = sp (1 + e^r - 1) and e^-x/2 = sm (1 + e^-r - 1), and with ssum = sp + sm, sdif = sp - sm
+    ///   cosh = ssum + r sdif + r^2 (ge ssum + r go sdif),  sinh = sdif + r ssum + r^2 (ge sdif + r go ssum).
+    /// Negating x negates n and r and swaps sp and sm (the tables are correctly rounded, so 2^(-n/8) / 2 is the same double
+    /// both ways), hence sdif and r change sign and ssum does not: every fma below changes sign or keeps it exactly, and
+    /// sinh is odd and cosh even to the last bit without `abs` or `copysign`. Valid up to |x| = 704, where the exponent of
+    /// 2^(+-n/8) leaves the bits of a normal number: the callers hand the lanes beyond (x^2 above 704^2) to `half_exp_abs`.
+    /// `ge` is only the inner step of the even part, fma(g1, r^2, g3): the callers finish it as
+    /// fma(ssum r^2, ge, ssum g5) (or sdif), which puts the multiplication by the sum or the difference beside the
+    /// polynomial instead of after it (a shorter chain).
+    template<ArithBackend B, class P>
+    VX_INLINE void exp_halves(B b, const P& kp, typename B::val x, typename B::val& r, typename B::val& r2,
+                              typename B::val& ge, typename B::val& go, typename B::val& ssum, typename B::val& sdif) {
+        namespace E = poly::expfam;
+        namespace H = hyp_k;
+        const auto shift = kp(H::shift);
+        const auto z     = b.fma(x, kp(H::inv_ln2_8), shift);          // x 8/ln2 + 1.5 2^52: n in the low bits
+        const auto u     = b.to_bits(z);
+        const auto n     = b.sub(z, shift);                             // round(x 8/ln2), exact
+        r = b.fma(n, kp(H::ln2_8), x);                                  // ln2/8 in two parts
+        r = b.fma(n, kp(H::ln2_8 + 1), r);
+        r2 = b.mul(r, r);
+        const auto sh = b.ishl(u, 49);
+        ge = b.fma(kp(H::g + 1), r2, kp(H::g + 3));
+        go = b.fma(b.fma(kp(H::g), r2, kp(H::g + 2)), r2, kp(H::g + 4));
+        const auto sp = b.from_bits(b.iadd(b.lookup8_bits(E::exp_half_p, u), sh));   // 2^(n/8) / 2
+        const auto sm = b.from_bits(b.isub(b.lookup8_bits(E::exp_half_m, u), sh));   // 2^(-n/8) / 2
+        ssum = b.add(sp, sm);
+        sdif = b.sub(sp, sm);
+    }
+    /// sinh(x), max error 1.9 ULP (measured; 1.5 above 20). Exactly odd; sinh(+-0) = +-0, overflows to +-inf from |x| = 710.48.
     ///
-    /// ARM's design (optimized-routines, math/aarch64/advsimd/sinh.c), reimplemented: with t = e^|x| - 1 from
-    /// `expm1_reduced`, e^|x| - e^-|x| = t + t / (t + 1), both terms positive (no cancellation for small x, where
-    /// expm1 keeps the digits), one division, times half the sign of x. Above |x| = 709, where `expm1_reduced` ends,
-    /// e^|x| / 2 of `half_exp_abs` takes over, on the lanes that need it.
+    /// No division: sinh = sdif + r ssum + r^2 (ge sdif + r go ssum) of `exp_halves`, from |x| = 1/2 on, where the
+    /// difference of the two table values loses at most 2.2 times their rounding. Below 1/2 the odd series x + x^3 P(x^2)
+    /// (degree 4 in x^2) takes over; both are computed and one selected. Above 704 `half_exp_abs`.
     template<ArithBackend B>
     VX_INLINE typename B::val sinh_core(B b, typename B::val x) {
-        const auto ax = b.abs(x);
-        const auto t  = expm1_reduced<B>(b, ax);
-        const auto d  = b.add(t, b.div(t, b.add(t, b.k(1.0))));
-        auto out = b.mul(b.copysign(b.k(0.5), x), d);
-        if (b.any_lt(b.k(709.0), ax))
-            out = b.select_lt(b.k(709.0), ax, b.copysign(half_exp_abs<B>(b, x), x), out);
+        namespace H = hyp_k;
+        const auto kp = b.pool(hyp_pool);
+        typename B::val r, r2, ge, go, ssum, sdif;
+        exp_halves<B>(b, kp, x, r, r2, ge, go, ssum, sdif);
+        const auto rs   = b.mul(r, ssum);
+        const auto big  = b.fma(r2, b.fma(rs, go, b.fma(b.mul(sdif, r2), ge, b.mul(sdif, kp(H::g + 5)))), b.fma(r, ssum, sdif));
+        const auto s    = b.mul(x, x);
+        const auto small = b.fma(b.mul(x, s), horner_pairs_k<H::small, 5>(b, kp, s, b.mul(s, s)), x);
+        auto out = b.select_lt(s, kp(H::quarter), small, big);
+        if (b.any_lt(kp(H::limit2), s))
+            out = b.select_lt(kp(H::limit2), s, b.copysign(half_exp_abs<B>(b, x), x), out);
         return out;
     }
-    /// cosh(x), max error 1.5 ULP (measured; the exponential's 1.0, the quotient's 0.5 and the sum's 0.5, scaled by the
-    /// two terms). cosh = (e^|x| + e^-|x|) / 2 with e = `exp_core`(|x|), as e / 2 + (1/2) / e: one division, and the
-    /// sum of two positive terms. Above |x| = 704 (where `exp_core` leaves its fast arm) e^|x| / 2 of `half_exp_abs`,
-    /// on the lanes that need it: it overflows exactly where cosh does (710.48).
+    /// cosh(x), max error 1.9 ULP (measured; 1.5 above 20). Exactly even; cosh(+-0) = 1. cosh = ssum + r sdif + r^2 (ge ssum + r go sdif)
+    /// of `exp_halves`: no division, the sum of two positive terms. Above 704, e^|x| / 2 of `half_exp_abs`.
     template<ArithBackend B>
     VX_INLINE typename B::val cosh_core(B b, typename B::val x) {
-        const auto ax = b.abs(x);
-        const auto e  = exp_core<B>(b, ax);
-        auto out = b.fma(e, b.k(0.5), b.div(b.k(0.5), e));
-        if (b.any_lt(b.k(704.0), ax)) out = b.select_lt(b.k(704.0), ax, half_exp_abs<B>(b, x), out);
+        namespace H = hyp_k;
+        const auto kp = b.pool(hyp_pool);
+        typename B::val r, r2, ge, go, ssum, sdif;
+        exp_halves<B>(b, kp, x, r, r2, ge, go, ssum, sdif);
+        const auto rd  = b.mul(r, sdif);
+        auto out = b.fma(r2, b.fma(rd, go, b.fma(b.mul(ssum, r2), ge, b.mul(ssum, kp(H::g + 5)))), b.fma(r, sdif, ssum));
+        const auto s = b.mul(x, x);
+        if (b.any_lt(kp(H::limit2), s)) out = b.select_lt(kp(H::limit2), s, half_exp_abs<B>(b, x), out);
         return out;
     }
     /// 2^-Halvings / q to within 5.1% for q = 0 (a large finite number) and every positive normal q: the bits of the
@@ -1541,6 +1710,22 @@ namespace math::kernels {
         return b.add(s, b.add(tail, b.add(e1, err)));
     }
 
+    /// -log(q) for a positive normal q, rounded once: the sum hi + lo + r^3 Q of `pow_log`, whose absolute error is below
+    /// 2^-61.5, so half an ULP of w where `log_core` has up to 2.4. The polynomials of the wide arms below carry the
+    /// error of w into the result (halved in the tails, where z goes as sqrt w, and as dP/dw in the centre): with the
+    /// logarithm of `log_core` normal_inv was 3.1 ULP at p = 4.7e-5, with this one it is 2.2. For a q that is not a
+    /// positive normal (zero, subnormal, negative, NaN, infinite) the value is finite garbage, which the callers
+    /// discard.
+    template<ArithBackend B>
+    VX_INLINE typename B::val ninv_minus_log(B b, typename B::val q) {
+        typename B::val hi, lo, lo4, r3, poly;
+        pow_log<B>(b, b.to_bits(q), b.k(0.0), hi, lo, lo4, r3, poly);
+        return b.neg(b.add(hi, b.fma(r3, poly, b.add(lo, lo4))));
+    }
+
+    /// e^-40 (`poly::ninv_fit::w_tail`): the q = 4 p (1 - p) below which `normal_inv_wide_core` takes the Newton step.
+    inline constexpr double k_ninv_q_tail = 0x1.39792499b1a24p-58;
+
     /// The wide-domain standard normal quantile, and the fallback of `normal_inv_core` for the lanes below its table
     /// (p < 2^-9, p > 1 - 2^-9, the special values): one function of w = -log(1 - x^2), x = 2p - 1 (so 1 - x^2 = 4 p
     /// (1 - p)), after Giles ("Approximating the erfinv function", GPU Gems 2011) but with polynomials fitted here in
@@ -1550,9 +1735,9 @@ namespace math::kernels {
     ///     for w in (6.25, 40]  (p down to 1e-18):      |z| = Y(sqrt w), Y of degree 28 in sqrt w, the sign of x
     ///     beyond (p < 1e-18, p = 0, 1):                the AS241 seed and Newton step, `normal_inv_newton_core`
     ///
-    /// The work is one logarithm (`log_core`, itself a division and a degree-6 polynomial), 24 fmas and a product: no
-    /// division beyond the logarithm's, no table, no gather, and no Newton step. Every branch skips work whose result
-    /// every lane discards (`any_lt`): the tails cost a lane nothing unless some lane of its vector is in one.
+    /// The work is one logarithm (`ninv_minus_log`: eight cells, a polynomial of degree 8, no division), 24 fmas and a
+    /// product: no division, no gather, and no Newton step. Every branch skips work whose result every lane discards
+    /// (`any_lt`): the tails cost a lane nothing unless some lane of its vector is in one.
     ///
     /// x = 2p - 1 is exact for p >= 1/4, and 4 p (1 - p) = 4 (p - p p) takes one rounding (an fma on the exact
     /// product), so that nothing is lost for p near 1, where 1 - p is exact, nor near 0, where it is 1. Accuracy: see
@@ -1560,12 +1745,14 @@ namespace math::kernels {
     /// error enters halved in the tails (|z| goes as sqrt w) and as dP/dw in the centre.
     ///
     /// normal_inv(0) = -inf, normal_inv(1) = +inf, NaN outside [0, 1] and for NaN. A subnormal p is below 1e-18: it
-    /// takes the Newton path, whose value is that of DBL_MIN (see `normal_inv_newton_core`).
+    /// takes the Newton path, whose value is that of DBL_MIN (see `normal_inv_newton_core`). The lanes whose q is not a
+    /// positive normal number (p outside (0, 1), p subnormal or 0, NaN) are told by q, not by w, which is garbage there.
     template<ArithBackend B>
     VX_INLINE typename B::val normal_inv_wide_core(B b, typename B::val p) {
         namespace F = poly::ninv_fit;
+        static_assert(F::w_tail == 40.0);   // k_ninv_q_tail = e^-w_tail
         const auto q = b.mul(b.k(4.0), b.fma(b.neg(p), p, p));
-        const auto w = b.neg(log_core<B>(b, q));
+        const auto w = ninv_minus_log<B>(b, q);
         // z = (2p - 1) P = fma(2P, p, -P): one rounding of the exact value, so that x = 2p - 1, which is not exact for
         // p < 1/4, is never rounded on its own.
         const auto pw = ninv_polynomial<F::CentreNormal, B>(b, w);
@@ -1573,10 +1760,12 @@ namespace math::kernels {
         if (b.any_lt(b.k(F::w_centre), w)) {
             const auto mag = ninv_polynomial<F::TailNormal, B>(b, b.sqrt(w));
             z = b.select_lt(b.k(F::w_centre), w, b.copysign(mag, b.fma(b.k(2.0), p, b.k(-1.0))), z);
-            // w > 40 or infinite (p = 0 and 1): the whole function of the previous design, for those lanes.
-            if (b.any_lt(b.k(F::w_tail), w)) z = b.select_lt(b.k(F::w_tail), w, normal_inv_newton_core<B>(b, p), z);
         }
-        return z;
+        // q < e^-40 (w > 40), q = 0 (p = 0 and 1) and q < 0 (p outside [0, 1]): the whole function of the previous
+        // design, the Newton step, for those lanes. A NaN p and p = +inf (-p p + p is NaN there) have a NaN q, which
+        // no test takes, and a garbage z: the NaN is put back.
+        if (b.any_lt(q, b.k(k_ninv_q_tail))) z = b.select_lt(q, b.k(k_ninv_q_tail), normal_inv_newton_core<B>(b, p), z);
+        return keep_nan<B>(b, q, z);
     }
 
     /// The wide-domain erfinv, the fallback of `erfinv_core` for |x| > 0.996 and the special values: exactly odd, x
@@ -1589,7 +1778,7 @@ namespace math::kernels {
         namespace F = poly::ninv_fit;
         const auto one = b.k(1.0);
         const auto ax = b.abs(x);
-        const auto w = b.neg(log_core<B>(b, b.fma(b.neg(x), x, one)));
+        const auto w = ninv_minus_log<B>(b, b.fma(b.neg(x), x, one));   // garbage for |x| >= 1, replaced below
         auto r = b.mul(x, ninv_polynomial<F::CentreErf, B>(b, w));
         if (b.any_lt(b.k(F::w_centre), w)) {
             const auto mag = ninv_polynomial<F::TailErf, B>(b, b.sqrt(w));
@@ -1669,9 +1858,17 @@ namespace math::kernels {
     template<ArithBackend B>
     VX_INLINE typename B::val erfinv_core(B b, typename B::val x) {
         namespace R = poly::ninv_rows;
-        const auto t = b.sub(b.k(1.0), b.abs(x));
-        const auto q = ninv_rows_eval<B>(b, R::erf_rows, R::erf_base, t);
+        const auto ax = b.abs(x);
+        const auto t  = b.sub(b.k(1.0), ax);
+        const auto q  = ninv_rows_eval<B>(b, R::erf_rows, R::erf_base, t);
         auto r = b.mul(x, q);
+        // 1 - |x| rounds to 1 for |x| <= 2^-54 (the tie goes to 1), which is past the last piece of the table, where
+        // its polynomial is not Q at all (0.8945 where Q(1) = sqrt(pi)/2 = 0.88623). There erfinv(x) is x sqrt(pi)/2
+        // to the rounding (the next term is x^2 pi/12, below 2^-107). A clamp of t in front of the table (`min`) costs
+        // 4 cycles on the chain of the whole function, 8% at AVX2 on a Cascade Lake and on a Raptor Lake; this test
+        // is off the chain, one compare and a branch that only a tiny |x| takes.
+        constexpr double k_tiny = 0x1.0000000000001p-54;
+        if (b.any_lt(ax, b.k(k_tiny))) r = b.select_lt(ax, b.k(k_tiny), b.mul(x, b.k(0x1.c5bf891b4ef6bp-1)), r);
         if (b.any_lt(t, b.k(R::erf_u_min))) r = b.select_lt(t, b.k(R::erf_u_min), erfinv_wide_core<B>(b, x), r);
         return r;
     }
@@ -1833,11 +2030,62 @@ namespace math::kernels {
         c = b.mul(sign_c, poly_c);
     }
 
+    /// `reduce_pi` on the rows RA, RA + 1, RA + 2 of `trig_pool` (-pi or -pi/2 in three parts), and in `s` the square of the
+    /// argument after the first two: the third part is below 2^-106 q and changes d^2 by at most 2^-52 of itself where
+    /// it matters (d >= 2^-27; below that d^2 U(d^2) is negligible whatever d^2 is), so the square does not wait for the
+    /// third `fma`: a shorter chain, which the loop of a throughput-bound caller feels.
+    template<std::size_t RA, ArithBackend B, class P>
+    VX_INLINE typename B::val reduce_pi_k(B b, const P& kp, typename B::val x, typename B::val q, typename B::val& s) {
+        auto d = b.fma(q, kp(RA), x);
+        d      = b.fma(q, kp(RA + 1), d);
+        s      = b.mul(d, d);
+        return b.fma(q, kp(RA + 2), d);
+    }
+
     // sin, cos and tan: a short fast arm for |x| < 2^24 and `sincos_core` (Cody-Waite to 2^48, Payne-Hanek above) for the
     // lanes beyond, behind `any_lt`. The fast arm is SLEEF's u35 design (src/libm/sleefsimddp.c, Boost Software
     // License) rebuilt on exact reductions: x is reduced modulo pi (sin), modulo pi with a half turn added (cos) or
     // modulo pi/2 (tan) by `fma`s with pi in three parts (trig_fast_coeffs.hpp), and the polynomial runs on |d| <= pi/2
-    // (pi/4 for tan), as independent pairs (`horner_pairs`). No table.
+    // (pi/4 for tan), as independent pairs (`horner_pairs`). No table. The constants are rows of `trig_pool` (memory
+    // operands on AVX2), and the guard on |x| is the first thing a call does: the lanes beyond 2^24 go to a cold function.
+
+    /// Row numbers of `trig_pool`, the constants of the fast arms of sin, cos and tan: 1/pi, 2/pi, the rounding shift, 1/2,
+    /// 2, -1, 1, the limit of the fast arm; then -pi (A, B, C) and -pi/2 (A, B, C) in three consecutive rows each, the
+    /// polynomials `sin_u` (8), `tan_n` (4) and `tan_d` (3); then, for the rounding toward zero of `cos_fast` on AVX-512,
+    /// -1/pi, 2^52, 2^52 - 1/2 and +pi (A, B, C).
+    namespace trig_k {
+        inline constexpr std::size_t inv_pi = 0, two_over_pi = 1, shift = 2, half = 3, two = 4, minus_one = 5, one = 6,
+                                     limit = 7, pi = 8, pi_half = 11, sin_u = 14, tan_n = 22, tan_d = 26, neg_inv_pi = 29, two52 = 30, half_off = 31,
+                                     pi_pos = 32, count = 35;
+    }
+    inline constexpr auto trig_pool = [] {
+        namespace T = poly::trigfast;
+        double a[trig_k::count] = {};
+        a[trig_k::inv_pi]      = T::inv_pi;
+        a[trig_k::two_over_pi] = T::two_over_pi;
+        a[trig_k::shift]       = 0x1.8p52;
+        a[trig_k::half]        = 0.5;
+        a[trig_k::two]         = 2.0;
+        a[trig_k::minus_one]   = -1.0;
+        a[trig_k::one]         = 1.0;
+        a[trig_k::limit]       = 0x1p24;
+        a[trig_k::pi]          = -T::pi_a;
+        a[trig_k::pi + 1]      = -T::pi_b;
+        a[trig_k::pi + 2]      = -T::pi_c;
+        a[trig_k::pi_half]     = -T::pi_a * 0.5;
+        a[trig_k::pi_half + 1] = -T::pi_b * 0.5;
+        a[trig_k::pi_half + 2] = -T::pi_c * 0.5;
+        for (std::size_t i = 0; i < 8; ++i) a[trig_k::sin_u + i] = T::sin_u[i];
+        for (std::size_t i = 0; i < 4; ++i) a[trig_k::tan_n + i] = T::tan_n[i];
+        for (std::size_t i = 0; i < 3; ++i) a[trig_k::tan_d + i] = T::tan_d[i];
+        a[trig_k::neg_inv_pi]  = -T::inv_pi;
+        a[trig_k::two52]       = 0x1p52;
+        a[trig_k::half_off]    = 0x1p52 - 0.5;
+        a[trig_k::pi_pos]      = T::pi_a;
+        a[trig_k::pi_pos + 1]  = T::pi_b;
+        a[trig_k::pi_pos + 2]  = T::pi_c;
+        return ConstPool<trig_k::count>(a);
+    }();
 
     /// |x| below which sin, cos and tan take the fast arm. The quotient x / pi is rounded to 2^-53 of itself, so q is
     /// off by one only when x / pi is within 2^-53 |x / pi| of a half integer, and then d is still within the margin of
@@ -1852,14 +2100,38 @@ namespace math::kernels {
         return b.from_bits(b.iadd(b.to_bits(r), b.ishl(u, 63)));
     }
 
-    /// sin d for |d| <= pi/2 (1 + 2^-20): d (1 + s U(s)), s = d^2, U of degree 7 (trig_fast_coeffs.hpp, 0.02 x 2^-53
-    /// relative to the result; the coefficients are chosen so that sin_poly(fl(pi/2)) is exactly 1, which makes cos(0)
-    /// exactly 1). The product form keeps the sign of a zero d, which d + d s U(s) would lose.
-    template<ArithBackend B>
-    VX_INLINE typename B::val sin_poly(B b, typename B::val d) {
-        const auto s = b.mul(d, d);
-        const auto w = b.fma(s, horner_pairs<B>(b, s, b.mul(s, s), poly::trigfast::sin_u), b.k(1.0));
+    /// sin d for |d| <= pi/2 (1 + 2^-20): d (1 + s U(s)), s = d^2 (the caller's square, see `reduce_pi_k`), U of degree 7
+    /// (trig_fast_coeffs.hpp, 0.02 x 2^-53 relative to the result; the coefficients are chosen so that sin_poly(fl(pi/2))
+    /// is exactly 1, which makes cos(0) exactly 1). The product form keeps the sign of a zero d, which d + d s U(s) would
+    /// lose.
+    template<ArithBackend B, class P>
+    VX_INLINE typename B::val sin_poly(B b, const P& kp, typename B::val d, typename B::val s) {
+        namespace K = trig_k;
+        const auto w = b.fma(s, horner_pairs_k<K::sin_u, 8>(b, kp, s, b.mul(s, s)), kp(K::one));
         return b.mul(d, w);
+    }
+
+    /// The fast arm of `sin_core`: right for |x| < `k_trig_fast_limit` in every lane, meaningless beyond.
+    template<ArithBackend B>
+    VX_INLINE typename B::val sin_fast(B b, typename B::val x) {
+        namespace K = trig_k;
+        const auto kp    = b.pool(trig_pool);
+        const auto shift = kp(K::shift);
+        const auto z     = b.fma(x, kp(K::inv_pi), shift);
+        const auto q     = b.sub(z, shift);
+        typename B::val s;
+        const auto d = flip_by_parity<B>(b, reduce_pi_k<K::pi>(b, kp, x, q, s), b.to_bits(z));   // (-1)^q d: the sign applies to d, not to the product
+        return sin_poly<B>(b, kp, d, s);
+    }
+    /// sin of a vector with a lane at or beyond `k_trig_fast_limit`, out of line (and cold) so that the loop of a caller holds
+    /// the fast arm alone: with the arm for the large arguments inline, GCC keeps the constants and the copies of x of both
+    /// arms alive across the loop and repeats broadcasts in it. The lanes below the limit take the second copy of the fast
+    /// arm.
+    template<ArithBackend B>
+    [[gnu::noinline, gnu::cold]] typename B::val sin_wide(B b, typename B::val x, typename B::val ax) {
+        typename B::val sn, c;
+        sincos_core<B>(b, x, sn, c);
+        return b.select_lt(b.k(k_trig_fast_limit), ax, sn, sin_fast<B>(b, x));
     }
 
     /// sin(x), max error 2.4 ULP (measured; 1.6 from 2^24 on), sin(+-0) = +-0 and sin(NaN or +-inf) = NaN.
@@ -1868,17 +2140,50 @@ namespace math::kernels {
     /// sin x = (-1)^q sin d.
     template<ArithBackend B>
     VX_INLINE typename B::val sin_core(B b, typename B::val x) {
-        const auto shift = b.k(0x1.8p52);
-        const auto z = b.fma(x, b.k(poly::trigfast::inv_pi), shift);
-        const auto q = b.sub(z, shift);
-        auto out = flip_by_parity<B>(b, sin_poly<B>(b, reduce_pi<B>(b, x, q, 1.0)), b.to_bits(z));
         const auto ax = b.abs(x);
-        if (b.any_lt(b.k(k_trig_fast_limit), ax)) {
-            typename B::val s, c;
-            sincos_core<B>(b, x, s, c);
-            out = b.select_lt(b.k(k_trig_fast_limit), ax, s, out);
+        if (b.any_lt(b.k(k_trig_fast_limit), ax)) [[unlikely]]
+            return sin_wide<B>(b, x, ax);
+        return sin_fast<B>(b, x);
+    }
+
+    /// The fast arm of `cos_core`, as `sin_fast`.
+    ///
+    /// On AVX-512 (`B::zmm`) the half turn comes from rounding toward zero, as SVML's cosine does: with t = -|x|, the
+    /// product t (-1/pi) + 2^52 rounded toward zero is z = 2^52 + k, k = floor(|x| / pi) (|x| / pi >= 0 is below 2^52 here,
+    /// where an ulp of the sum is 1), so m = z - (2^52 - 1/2) = k + 1/2 is the half-integer multiple of pi with the
+    /// remainder e = m pi - |x| in (-pi/2, pi/2] (the sign of d below): two operations for the m that
+    /// the general arm gets in four (the sum with 1/2, the rounding constant, its removal and 2m - 1), and the parity of k
+    /// is the low bit of z. cos x = cos |x| = (-1)^(k+1) sin(|x| - m pi) = (-1)^k sin(e), so the flip by the parity of z
+    /// applies to e and the polynomial is the same. The reduction runs on the products m pi_a, m pi_b, m pi_c of the
+    /// same odd multiples of pi/2 as the general arm's (2m times pi/2), so e is the d of the general arm, negated, except
+    /// where |x| / pi is an integer to the last bit (a tie that rounds to even there and down here): both are then within
+    /// the polynomial's interval.
+    template<ArithBackend B>
+    VX_INLINE typename B::val cos_fast(B b, typename B::val x) {
+        namespace K = trig_k;
+        const auto kp = b.pool(trig_pool);
+        typename B::val s;
+        if constexpr (B::zmm) {
+            const auto nax = b.nabs(x);
+            const auto z   = b.fma_rz(nax, kp(K::neg_inv_pi), kp(K::two52));
+            const auto m   = b.sub(z, kp(K::half_off));
+            const auto e   = flip_by_parity<B>(b, reduce_pi_k<K::pi_pos>(b, kp, nax, m, s), b.to_bits(z));
+            return sin_poly<B>(b, kp, e, s);
+        } else {
+            const auto shift = kp(K::shift);
+            const auto z = b.add(b.fma(x, kp(K::inv_pi), kp(K::half)), shift);
+            const auto m = b.sub(z, shift);
+            const auto q = b.fma(m, kp(K::two), kp(K::minus_one));          // 2m - 1: an odd number of half turns
+            const auto d = flip_by_parity<B>(b, reduce_pi_k<K::pi_half>(b, kp, x, q, s), b.to_bits(z));
+            return sin_poly<B>(b, kp, d, s);
         }
-        return out;
+    }
+    /// `sin_wide` for the cosine.
+    template<ArithBackend B>
+    [[gnu::noinline, gnu::cold]] typename B::val cos_wide(B b, typename B::val x, typename B::val ax) {
+        typename B::val sn, c;
+        sincos_core<B>(b, x, sn, c);
+        return b.select_lt(b.k(k_trig_fast_limit), ax, c, cos_fast<B>(b, x));
     }
 
     /// cos(x), max error 2.5 ULP (measured, 2.6 for |x| < 1e-4; 1.6 from 2^24 on), cos(x) = 1 for |x| <= 2^-53 (+-0
@@ -1889,38 +2194,38 @@ namespace math::kernels {
     /// the argument of the polynomial is small where cos is (no cancellation near the zeros of the cosine).
     template<ArithBackend B>
     VX_INLINE typename B::val cos_core(B b, typename B::val x) {
-        const auto shift = b.k(0x1.8p52);
-        const auto z = b.add(b.fma(x, b.k(poly::trigfast::inv_pi), b.k(0.5)), shift);
-        const auto m = b.sub(z, shift);
-        const auto q = b.fma(m, b.k(2.0), b.k(-1.0));                   // 2m - 1: an odd number of half turns
-        auto out = flip_by_parity<B>(b, sin_poly<B>(b, reduce_pi<B>(b, x, q, 0.5)), b.to_bits(z));
-        const auto ax = b.abs(x);
-        if (b.any_lt(b.k(k_trig_fast_limit), ax)) {
-            typename B::val s, c;
-            sincos_core<B>(b, x, s, c);
-            out = b.select_lt(b.k(k_trig_fast_limit), ax, c, out);
+        if constexpr (B::zmm) {
+            // -|x| is the one operation that `cos_fast` takes on x: the guard looks at it, below -2^24.
+            if (b.any_lt(b.nabs(x), b.k(-k_trig_fast_limit))) [[unlikely]]
+                return cos_wide<B>(b, x, b.abs(x));
+        } else {
+            const auto ax = b.abs(x);
+            if (b.any_lt(b.k(k_trig_fast_limit), ax)) [[unlikely]]
+                return cos_wide<B>(b, x, ax);
         }
-        return out;
+        return cos_fast<B>(b, x);
     }
 
     /// The two operands of the quotient tan d = d N(s) / D(s) (s = d^2, |d| <= pi/4 (1 + 2^-20), N = 1 + s Nn(s) with
     /// Nn of degree 3 and D = 1 + s^2 Dn(s) with Dn of degree 2: trig_fast_coeffs.hpp) that give tan q pi/2 + d: for an
     /// even q, d N over D; for an odd q the tangent is minus the cotangent, so the same two numbers the other way round
-    /// (the minus sign is the caller's). `odd` has its sign bit set in the lanes of an odd q (`select_sign` reads it;
+    /// (the minus sign is the caller's). `odd` has its sign bit set in the lanes of an odd q (`swap_sign` reads it;
     /// the other bits do not matter).
     ///
     /// The shape of the two keeps the rounding errors small: d N is d + d s Nn, one rounding of a sum that is mostly d,
     /// and D has no term in s, so it stays within 7 percent of 1 (a rational function with a term in s is down to 0.72
-    /// at d = pi/4, and its rounding errors are 0.4 ULP larger). `copysign` restores the sign of a zero d, which the
-    /// sum loses (a product of two negative zeros is positive and +0 + -0 is +0).
-    template<ArithBackend B>
-    VX_INLINE void tan_operands(B b, typename B::val d, typename B::bits odd, typename B::val& top, typename B::val& bot) {
-        namespace T = poly::trigfast;
-        const auto s = b.mul(d, d);
-        const auto num = b.copysign(b.fma(b.mul(d, s), horner<B>(b, s, T::tan_n), d), d);
-        const auto den = b.fma(b.mul(s, s), horner<B>(b, s, T::tan_d), b.k(1.0));
-        top = b.select_sign(odd, den, num);
-        bot = b.select_sign(odd, num, den);
+    /// at d = pi/4, and its rounding errors are 0.4 ULP larger). d N keeps the sign of d, a zero d included, with no
+    /// operation for it: the constant term of Nn is positive, so for d = -0 the product d s Nn is -0, and -0 + -0 is -0
+    /// (a negative constant term would give +0 there, and `copysign` would be needed: the static_assert guards it).
+    /// Where d is not zero the sum has its sign too: N is between 1 and 1.2 on the whole interval.
+    template<ArithBackend B, class P>
+    VX_INLINE void tan_operands(B b, const P& kp, typename B::val d, typename B::val s, typename B::bits odd,
+                                typename B::val& top, typename B::val& bot) {
+        namespace K = trig_k;
+        static_assert(poly::trigfast::tan_n[3] > 0.0, "the sign of a zero d needs a positive constant term of Nn");
+        const auto num = b.fma(b.mul(d, s), horner_k<K::tan_n, 4>(b, kp, s), d);
+        const auto den = b.fma(b.mul(s, s), horner_k<K::tan_d, 3>(b, kp, s), kp(K::one));
+        b.swap_sign(odd, num, den, top, bot);   // an odd q: den over num
     }
 
     /// tan of the lanes of `sincos_core`'s range that the fast arm does not take (|x| >= 2^24, up to DBL_MAX; NaN for
@@ -1933,10 +2238,32 @@ namespace math::kernels {
         trig_reduce<B>(b, x, q, r, rl);
         const auto par = b.sub(q, b.mul(b.k(2.0), b.floor(b.mul(q, b.k(0.5)))));   // 1 for an odd q, else 0
         typename B::val top, bot;
-        tan_operands<B>(b, r, b.select_bits_lt(b.k(0.5), par, b.ku(0x8000000000000000ULL), b.ku(0)), top, bot);
+        tan_operands<B>(b, b.pool(trig_pool), r, b.mul(r, r),
+                        b.select_bits_lt(b.k(0.5), par, b.ku(0x8000000000000000ULL), b.ku(0)), top, bot);
         const auto sgn = b.select_lt(par, b.k(0.5), b.k(1.0), b.k(-1.0));          // tan = -cot for an odd q
         const auto w = b.div(top, bot);
         return b.mul(sgn, b.fma(b.mul(rl, sgn), b.fma(w, w, b.k(1.0)), w));
+    }
+
+    /// The fast arm of `tan_core`, as `sin_fast`.
+    template<ArithBackend B>
+    VX_INLINE typename B::val tan_fast(B b, typename B::val x) {
+        namespace K = trig_k;
+        const auto kp    = b.pool(trig_pool);
+        const auto shift = kp(K::shift);
+        const auto z = b.fma(x, kp(K::two_over_pi), shift);
+        const auto q = b.sub(z, shift);
+        typename B::val s;
+        const auto d = reduce_pi_k<K::pi_half>(b, kp, x, q, s);
+        const auto u = b.to_bits(z);
+        typename B::val top, bot;
+        tan_operands<B>(b, kp, d, s, b.ishl(u, 63), top, bot);          // the sign bit is the parity of q
+        return flip_by_parity<B>(b, b.div(top, bot), u);
+    }
+    /// `sin_wide` for the tangent.
+    template<ArithBackend B>
+    [[gnu::noinline, gnu::cold]] typename B::val tan_wide(B b, typename B::val x, typename B::val ax) {
+        return b.select_lt(b.k(k_trig_fast_limit), ax, tan_slow<B>(b, x), tan_fast<B>(b, x));
     }
 
     /// tan(x), max error 2.9 ULP (measured; 2.4 from 2^24 on), tan(+-0) = +-0 and tan(NaN or +-inf) = NaN.
@@ -1945,19 +2272,10 @@ namespace math::kernels {
     /// of the cotangent from the parity of q.
     template<ArithBackend B>
     VX_INLINE typename B::val tan_core(B b, typename B::val x) {
-        namespace T = poly::trigfast;
-        const auto shift = b.k(0x1.8p52);
-        const auto z = b.fma(x, b.k(T::two_over_pi), shift);
-        const auto q = b.sub(z, shift);
-        const auto d = reduce_pi<B>(b, x, q, 0.5);
-        const auto u = b.to_bits(z);
-        typename B::val top, bot;
-        tan_operands<B>(b, d, b.ishl(u, 63), top, bot);                 // the sign bit is the parity of q
-        auto out = flip_by_parity<B>(b, b.div(top, bot), u);
         const auto ax = b.abs(x);
-        if (b.any_lt(b.k(k_trig_fast_limit), ax))
-            out = b.select_lt(b.k(k_trig_fast_limit), ax, tan_slow<B>(b, x), out);
-        return out;
+        if (b.any_lt(b.k(k_trig_fast_limit), ax)) [[unlikely]]
+            return tan_wide<B>(b, x, ax);
+        return tan_fast<B>(b, x);
     }
 
     /// atan(x), max error 2.6 ULP (at the low end of the middle range, |x| in [tan(pi/8), 1/2]; under 1.3 above 1 and
@@ -1969,21 +2287,26 @@ namespace math::kernels {
     ///     tan(pi/8) < |x| <= tan(3pi/8)   u = (|x| - 1)/(|x| + 1),  B = pi/4
     ///     |x| > tan(3pi/8)                u = -1/|x|,           B = pi/2
     /// as one quotient (alpha |x| - gamma) / (gamma |x| + alpha) whose coefficients alpha and gamma are 0 or 1 (a
-    /// select each, no branch), then atan(u) = u + u^3 P(u^2) with P of degree 9 (poly::atan_, Remez, 0.32 of 2^-53).
+    /// select each, no branch), then atan(u) = u + u^3 P(u^2) with P of degree 9 (poly::atan_, Remez, 0.32 of 2^-53),
+    /// evaluated in pairs of coefficients.
     /// Cephes' rational with two range folds, which this replaces, took three divisions. The ranges (and the clamp of
     /// |x| to DBL_MAX, which keeps alpha |x| finite for infinity) are why |x| = inf gives pi/2 with no case of its own.
     template<ArithBackend B>
     VX_INLINE typename B::val atan_core(B b, typename B::val x) {
         namespace A = poly::atan_;
         const auto one = b.k(1.0);
-        // NaN stays NaN (min takes its second operand); an infinity becomes DBL_MAX.
-        const auto ax  = b.min(b.k(std::numeric_limits<double>::max()), b.abs(x));
-        const auto gamma = b.select_lt(b.k(A::tanpi8), ax, one, b.k(0.0));
-        const auto alpha = b.select_lt(b.k(A::tan3pi8), ax, b.k(0.0), one);
+        const auto absx = b.abs(x);
+        // NaN stays NaN (min takes its second operand); an infinity becomes DBL_MAX. The two tests read |x|, which
+        // gives the same answer as the clamped value and is ready sooner.
+        const auto ax  = b.min(b.k(std::numeric_limits<double>::max()), absx);
+        const auto gamma = b.select_lt(b.k(A::tanpi8), absx, one, b.k(0.0));
+        const auto alpha = b.select_lt(b.k(A::tan3pi8), absx, b.k(0.0), one);
         const auto u = b.div(b.fma(ax, alpha, b.neg(gamma)), b.fma(ax, gamma, alpha));
         const auto z = b.mul(u, u);
-        auto p = b.k(A::P[0]);
-        for (std::size_t i = 1; i < std::size(A::P); ++i) p = b.fma(p, z, b.k(A::P[i]));
+        // P by pairs of coefficients (`horner_pairs`): five fmas in the chain after the division instead of nine, which
+        // a Cascade Lake Xeon feels at both widths (the scheduler cannot overlap a chain this long with the next
+        // vector's; 8% at AVX-512, 14% at AVX2), for the same number of fmas.
+        const auto p = horner_pairs<B>(b, z, b.mul(z, z), A::P);
         const auto t = b.fma(b.mul(u, z), p, u);                       // atan(u)
         const auto base = b.fma(b.sub(gamma, alpha), b.k(A::pi4_hi), b.k(A::pi4_hi));   // 0, pi/4 or pi/2, exactly
         return b.copysign(b.add(t, base), x);
@@ -1995,14 +2318,24 @@ namespace math::kernels {
     /// `z` comes from one `min`: x^2 < 1/4 <= (1 - |x|)/2 below 1/2, the other way above (the doubles around 1/2
     /// included), so there is no select for it; 1 - |x| is exact above 1/2. `zp` = z P(z). `big` is |x| >= 1/2.
     /// Outside [-1, 1] and for NaN the square root of z < 0 or NaN makes `y0` a NaN, so no case is needed for them.
-    template<ArithBackend B>
+    ///
+    /// The polynomial is evaluated in pairs of coefficients (`Pairs`: asin) or by Horner's rule (acos). Pairs halve the
+    /// chain of fmas and cost a product, a broadcast of a constant and a register copy more; asin gained 5% from it on
+    /// Intel and AMD servers, acos, whose epilogue is longer and whose 16 ymm registers are fewer, lost: its loop
+    /// at AVX2 had the extra broadcasts and copies and 51 instructions where Horner's has 46.
+    template<bool Pairs, ArithBackend B>
     VX_INLINE void asin_parts(B b, typename B::val ax, typename B::val& y0, typename B::val& zp) {
         namespace A = poly::asin_;
         const auto half = b.k(0.5);
         const auto t = b.fma(b.k(-0.5), ax, half);                    // (1 - |x|) / 2
         const auto z = b.min(b.mul(ax, ax), t);
+        // Horner's rule as a plain loop, not `horner()`: in the benchmark's loop GCC 14 compiles acos 17% slower at AVX2
+        // through the helper's fold expression (0.82 against 0.70 ns on Raptor Lake, the same on the CI servers).
         auto p = b.k(A::P[0]);
-        for (std::size_t i = 1; i < std::size(A::P); ++i) p = b.fma(p, z, b.k(A::P[i]));
+        if constexpr (Pairs)
+            p = horner_pairs<B>(b, z, b.mul(z, z), A::P);
+        else
+            for (std::size_t i = 1; i < std::size(A::P); ++i) p = b.fma(p, z, b.k(A::P[i]));
         zp = b.mul(z, p);
         y0 = b.select_lt(ax, half, ax, b.mul(b.k(-2.0), b.sqrt(t)));
     }
@@ -2018,7 +2351,7 @@ namespace math::kernels {
         namespace A = poly::asin_;
         const auto ax = b.abs(x);
         typename B::val y0, zp;
-        asin_parts<B>(b, ax, y0, zp);
+        asin_parts<true, B>(b, ax, y0, zp);
         const auto base = b.select_lt(ax, b.k(0.5), b.k(0.0), b.k(A::pio2_hi));
         return b.copysign(b.fma(y0, zp, b.add(y0, base)), x);
     }
@@ -2031,7 +2364,7 @@ namespace math::kernels {
         namespace A = poly::asin_;
         const auto ax = b.abs(x);
         typename B::val y0, zp;
-        asin_parts<B>(b, ax, y0, zp);
+        asin_parts<false, B>(b, ax, y0, zp);
         // y1 = -sgn(x) y0: -x below 1/2, +-2 sqrt(...) with the sign of x above (y0 = -2 sqrt(...) there).
         const auto y1 = b.select_lt(ax, b.k(0.5), b.neg(x), b.copysign(y0, x));
         const auto up = b.select_lt(x, b.k(0.0), b.k(A::pi_hi), b.k(0.0));
