@@ -1,0 +1,67 @@
+name: bench
+
+# Started by hand: N jobs, each on whatever machine GitHub hands out, run every variant against Intel SVML, glibc's
+# libmvec and SLEEF at AVX2 and (when the CPU has it) AVX-512, and upload results/<run>-<job>/.
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: "number of jobs (1-20)"
+        default: "20"
+      rounds:
+        description: "interleaved rounds per function (XBENCH_ROUNDS)"
+        default: "80"
+      functions:
+        description: "functions to time, space separated (empty: all)"
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      index: ${{ steps.p.outputs.index }}
+    steps:
+      - id: p
+        env:
+          N: ${{ inputs.jobs }}
+        run: echo "index=$(python3 -c 'import json, os; n = min(20, max(1, int(os.environ["N"]))); print(json.dumps(list(range(1, n + 1))))')" >> "$GITHUB_OUTPUT"
+
+  bench:
+    needs: plan
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.index) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/svml
+          key: svml-2026.3.0
+      - name: toolchain
+        run: |
+          command -v g++-14 || (sudo apt-get update -qq && sudo apt-get install -y -qq g++-14)
+          g++-14 --version | head -1
+          grep -m1 "model name" /proc/cpuinfo
+      - name: build
+        run: |
+          export SVML_LIB=$(bash ci/get_svml.sh)
+          bash ci/build.sh
+      - name: run
+        env:
+          XBENCH_ROUNDS: ${{ inputs.rounds }}
+          FUNCTIONS: ${{ inputs.functions }}
+          TAG: ${{ github.run_id }}-${{ matrix.job }}
+        run: |
+          export SVML_LIB=$(bash ci/get_svml.sh)
+          export LD_LIBRARY_PATH=$SVML_LIB
+          bash ci/run.sh "$TAG" $FUNCTIONS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ github.run_id }}-${{ matrix.job }}
+          path: results/

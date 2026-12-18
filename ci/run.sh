@@ -1,0 +1,27 @@
+#!/bin/bash
+# Runs the built benchmarks on this machine and writes results/<tag>/: cpu.txt, op_costs.txt and <variant>.txt.
+# The variants run in turn, each at AVX2 and, when the CPU has it, AVX-512; XBENCH_ROUNDS sets the rounds.
+# Usage: bash ci/run.sh <tag> [function ...]
+set -uo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+tag=$1; shift
+r=$root/results/$tag
+mkdir -p "$r"
+has512() { grep -q avx512f /proc/cpuinfo && grep -q avx512dq /proc/cpuinfo && grep -q avx512vl /proc/cpuinfo && grep -q avx512bw /proc/cpuinfo; }
+pin() { if command -v taskset >/dev/null; then taskset -c "$(( $(nproc) - 1 ))" "$@"; else "$@"; fi; }
+{
+    lscpu
+    echo "== model $(grep -m1 -E '^model\s' /proc/cpuinfo | grep -oE '[0-9]+$') microcode $(grep -m1 microcode /proc/cpuinfo | grep -oE '0x[0-9a-f]+')"
+    echo "== avx512 $(grep -o 'avx512[a-z0-9_]*' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+    echo "== glibc $(ldd --version | head -1 | grep -oE '[0-9.]+$')"
+    echo "== gather"; "$root/out/common/gather_avx2"; has512 && "$root/out/common/gather_avx512"
+} > "$r/cpu.txt" 2>&1
+{ pin "$root/out/common/op_costs_w4"; has512 && pin "$root/out/common/op_costs_w8"; } > "$r/op_costs.txt" 2>&1
+for o in "$root"/out/*/; do
+    v=$(basename "$o"); [ "$v" = common ] && continue
+    {
+        echo "== AVX2"; pin "$o/bench_w4" "$@"
+        if has512; then echo "== AVX-512"; pin "$o/bench_w8" "$@"; else echo "== AVX-512: none on this CPU"; fi
+    } > "$r/$v.txt" 2>&1
+done
+grep -m1 "Model name" "$r/cpu.txt"
