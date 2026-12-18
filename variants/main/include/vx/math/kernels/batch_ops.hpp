@@ -49,8 +49,9 @@ namespace math::kernels {
     } // namespace fwd
 
     /// `abi::Avx512` and the `Pair`s of it, in a file compiled for AVX-512: the ABIs that have the 512-bit operations of
-    /// `BatchOps` (`reduce16`, `lookup16`, `nabs`, `fma_rz`, `scale_floor`). A `Pair` runs each half through them, so that it
-    /// gives the bits of its half.
+    /// `BatchOps` (`reduce16`, `lookup16`, `nabs`, `fma_rz`, `scale_floor`, and `getmant75`, `getexp`, `lookup16_bits` of the
+    /// logarithm, and the register rows of `lookup_rows`). A `Pair` runs each half through them, so that it gives the bits
+    /// of its half.
     template<class Abi>
     inline constexpr bool zmm_abi_v = false;
 #if VX_HAS_AVX512
@@ -59,6 +60,20 @@ namespace math::kernels {
 #endif
     template<class Half>
     inline constexpr bool zmm_abi_v<abi::Pair<Half>> = zmm_abi_v<Half>;
+
+    /// The coefficient rows of `Tab` (`Rows` rows of 2^Stride doubles) as columns of 32: `t[j * 32 + r]` is
+    /// `Tab[min(r, Rows - 1) * 2^Stride + j]`, the form a register table (two `vpermt2pd` and a blend) reads.
+    template<const double* Tab, unsigned Rows, int Stride, int N>
+    struct RowColumns {
+        static constexpr std::array<double, 32 * N> make() {
+            std::array<double, 32 * N> a{};
+            for (int j = 0; j < N; ++j)
+                for (unsigned r = 0; r < 32; ++r)
+                    a[static_cast<std::size_t>(j) * 32 + r] = Tab[(r < Rows ? r : Rows - 1) * (1u << Stride) + j];
+            return a;
+        }
+        alignas(64) static constexpr std::array<double, 32 * N> t = make();
+    };
 
     template<class Abi>
     struct BatchOps {
@@ -157,6 +172,32 @@ namespace math::kernels {
             } else {
                 static_assert(std::is_same_v<Abi, abi::Avx512>);
                 return V::from_register(_mm512_permutex2var_pd(_mm512_loadu_pd(table), i.data, _mm512_loadu_pd(table + 8)));
+            }
+        }
+        /// `lookup16` of a table of bits.
+        VX_INLINE static U lookup16_bits(const std::uint64_t* table, const U& i) noexcept {
+            return bit_cast<std::uint64_t>(lookup16(reinterpret_cast<const double*>(table), i));
+        }
+        /// The mantissa of x scaled into [0.75, 1.5) by `vgetmantpd`: NaN for a negative x (-inf too) and for a NaN, +-1
+        /// for +-0 (the sign kept), 1 for +inf, a subnormal x normalised first.
+        VX_INLINE static V getmant75(const V& x) noexcept {
+            if constexpr (abi::is_pair_v<Abi>) {
+                using H = BatchOps<typename Abi::half>;
+                return join(H::getmant75(low_half(x)), H::getmant75(high_half(x)));
+            } else {
+                static_assert(std::is_same_v<Abi, abi::Avx512>);
+                return V::from_register(_mm512_getmant_pd(x.data, _MM_MANT_NORM_p75_1p5, _MM_MANT_SIGN_nan));
+            }
+        }
+        /// floor(log2 |x|) as a double by `vgetexppd`: -inf for +-0, +inf for +-inf, NaN for a NaN, a subnormal x
+        /// normalised first.
+        VX_INLINE static V getexp(const V& x) noexcept {
+            if constexpr (abi::is_pair_v<Abi>) {
+                using H = BatchOps<typename Abi::half>;
+                return join(H::getexp(low_half(x)), H::getexp(high_half(x)));
+            } else {
+                static_assert(std::is_same_v<Abi, abi::Avx512>);
+                return V::from_register(_mm512_getexp_pd(x.data));
             }
         }
         /// `-|x|`: the sign bit set, one `vpor`; NaN stays NaN.
@@ -289,6 +330,24 @@ namespace math::kernels {
             }
         }
 
+        /// One coefficient of `lookup_rows` from registers (AVX-512): the column `J` of the 32 rows of `Tab` is four
+        /// registers of 8; two `vpermt2pd` read the rows 0 to 15 and 16 to 31 (the index is `ri` & 15, `vpermt2pd`
+        /// reads four bits) and a blend by bit 4 of the row takes the one that holds it.
+#if VX_HAS_AVX512
+        template<int J, int N, const double* Tab, unsigned Rows, int Stride>
+        VX_INLINE static void rows_regs(__m512i ri, __mmask8 hi, typename V::register_type (&out)[N]) noexcept {
+            if constexpr (J < N) {
+                if constexpr (std::is_same_v<Abi, abi::Avx512>) {
+                    const double* c = RowColumns<Tab, Rows, Stride, N>::t.data() + J * 32;
+                    const __m512d a = _mm512_permutex2var_pd(_mm512_load_pd(c), ri, _mm512_load_pd(c + 8));
+                    const __m512d b = _mm512_permutex2var_pd(_mm512_load_pd(c + 16), ri, _mm512_load_pd(c + 24));
+                    out[J] = _mm512_mask_blend_pd(hi, a, b);
+                }
+                rows_regs<J + 1, N, Tab, Rows, Stride>(ri, hi, out);
+            }
+        }
+#endif
+
         /// The coefficient rows of a piecewise polynomial: element `j` of the result, in lane `l`, is
         /// `table[r * 2^StrideLog2 + j]` for `j < N` (N even), where `r` is the row number in the low 32 bits of lane
         /// `l` of `row`, taken as an unsigned integer and limited to `Rows - 1`: a row number below the table (a
@@ -296,17 +355,31 @@ namespace math::kernels {
         /// discards, reads inside the table. One 16-byte load per lane and coefficient pair, no gather instruction; the
         /// loads are plain loads of doubles, so every ABI gives the same bits.
         ///
+        /// With `Tab` given (the same table, as a template argument; at most 32 rows) AVX-512 reads the rows from
+        /// registers instead: a column of the table is 32 doubles in four registers, so a coefficient is two
+        /// `vpermt2pd` and a blend (3 uops on the ports of the fma, and 58 vector instructions for a polynomial of
+        /// degree 11 over 32 rows where the 16-byte loads and shuffles took 80). No memory access depends on the
+        /// row, so the stores, the reloads and the shuffles of the loads are gone, and the same values are read: the
+        /// bits are those of the loads.
+        ///
         /// On AVX2 and AVX-512 the limit and the shift are applied to all the dwords of a register (on AVX2 the odd
         /// dwords are the high halves of the lanes and ignored; on AVX-512 `vpermd` first packs the low dwords of the
         /// eight lanes into one half), which is stored and read back as scalars: through memory, because the optimizer
         /// would otherwise take the offsets out with `vmovd` and `vpextrd`, two uops each on the ports of the fma. On
         /// Cascade Lake that was measured equal to extracting them (the benchmark's per-call stack protector and frame
         /// are the only difference), and the memory form costs the fma ports nothing.
-        template<int N, unsigned Rows, int StrideLog2>
+        template<int N, unsigned Rows, int StrideLog2, const double* Tab = nullptr>
         VX_INLINE static std::array<V, N> lookup_rows(const double* table, const U& row) noexcept {
             static_assert(N > 0 && N % 2 == 0 && N <= (1 << StrideLog2));
 #if VX_HAS_AVX512
-            if constexpr (std::is_same_v<Abi, abi::Avx512>) {
+            if constexpr (std::is_same_v<Abi, abi::Avx512> && Tab != nullptr) {
+                static_assert(Rows <= 32);
+                const __m512i ri = _mm512_min_epu64(row.data, kbits<Rows - 1>().data);
+                const __mmask8 hi = _mm512_test_epi64_mask(ri, kbits<16>().data);
+                typename V::register_type raw[N];
+                rows_regs<0, N, Tab, Rows, StrideLog2>(ri, hi, raw);
+                return rows_wrap<N>(raw, std::make_integer_sequence<int, N>{});
+            } else if constexpr (std::is_same_v<Abi, abi::Avx512>) {
                 const __m256i lo = _mm512_castsi512_si256(_mm512_permutexvar_epi32(
                         _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0), row.data));
                 const __m256i r  = _mm256_slli_epi32(

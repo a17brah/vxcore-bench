@@ -38,6 +38,7 @@
 #include <cstddef>
 #include <iterator>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 VX_TARGET_BEGIN
@@ -117,7 +118,7 @@ namespace math::kernels {
         // element j = table[row 2^1 + j] for the row in the low dword of the bits, limited to the last of 1 rows
         { b.template lookup_rows<2, 1u, 1>(table, b.to_bits(v)) } -> std::same_as<std::array<typename B::val, 2>>;
         { b.pool(pool_probe)(std::size_t{}) } -> std::same_as<typename B::val>;   // constant i of a `ConstPool`, see there
-        { B::zmm } -> std::convertible_to<bool>;   // 512-bit operations exist (reduce16, lookup16, scale_floor, nabs, fma_rz), AVX-512 only
+        { B::zmm } -> std::convertible_to<bool>;   // 512-bit operations exist (reduce16, lookup16, lookup16_bits, getmant75, getexp, scale_floor, nabs, fma_rz), AVX-512 only
     };
 
     /// The integer constant `C` as bits in every lane. `C` is a template argument so that a backend can load it from
@@ -459,39 +460,68 @@ namespace math::kernels {
         }
     }
 
-    /// log(x + c) in the base of `C` (poly::log_tab::Ln, Log2, Log10 or Half) for a positive normal `x`, where c is the
-    /// part of the argument that rounding left out of `x` (only read when `Corr` is set, and then no larger than half
-    /// an ULP of x; `log1p_core` and the hyperbolic functions are the users). `shift` is subtracted from the binary exponent (the slow path of
-    /// `log_family` uses it for a subnormal `x` scaled up by 2^54). For any other `x` the value is finite garbage, to
-    /// be replaced by the caller.
+    /// {invc, logc} of every cell of `poly::log_tab::g128` in the base `C`, interleaved: the table that `log_tab_impl`
+    /// reads one 16-byte entry of per lane.
+    template<class C>
+    struct log_pairs {
+        using S = poly::log_tab::g128;
+        static constexpr std::size_t cells = std::size_t{1} << S::logn;
+        static constexpr std::array<double, 2 * cells> make() {
+            std::array<double, 2 * cells> a{};
+            for (std::size_t i = 0; i < cells; ++i) {
+                a[2 * i]     = std::bit_cast<double>(S::invc[i]);
+                a[2 * i + 1] = std::bit_cast<double>(C::logc[i]);
+            }
+            return a;
+        }
+        alignas(64) static constexpr std::array<double, 2 * cells> tab = make();
+    };
+
+    /// The base of a logarithm: the constants of `poly::log_tab` and `poly::log_gm` that go with it.
+    enum class LogBase { Ln, Log2, Log10, Half };
+    template<class S, LogBase L>
+    using log_constants = std::conditional_t<L == LogBase::Ln, typename S::Ln,
+                          std::conditional_t<L == LogBase::Log2, typename S::Log2,
+                          std::conditional_t<L == LogBase::Log10, typename S::Log10, typename S::Half>>>;
+
+    /// log(x + c) in the base `L` for a positive normal `x`, where c is the part of the argument that rounding left out
+    /// of `x` (only read when `Corr` is set, and then no larger than half an ULP of x; `log1p_core` and the hyperbolic
+    /// functions are the users). `shift` is subtracted from the binary exponent (the slow path of `log_family` uses it
+    /// for a subnormal `x` scaled up by 2^54). For any other `x` the value is finite garbage, to be replaced by the
+    /// caller.
     ///
-    /// The design of ARM's optimized-routines `log` (MIT, math/log.c) with eight cells instead of 128: the table is
-    /// small enough to be read from registers (`lookup8_bits`: one permute on AVX-512, two and a blend on AVX2), where
-    /// ARM's gather costs more than the rest of the function on the CPUs this library runs on, and the polynomial is
-    /// longer in return. There is no division. x = z 2^k and z in one of eight cells of [0.708, 1.417) by the integer
-    /// difference of the bits of x and of `off` (k in the top twelve bits, the cell in the three below: no
-    /// conversion, no comparison); log z = log c + log1p(r) with r = z invc - 1 (one fma; exact in the cell of 1,
-    /// where invc = 1), log1p(r) = r + r^2 q(r), q in Estrin form (poly::log_tab, gen_log_coeffs.py). The result is
-    /// ((k K + log c) + r) + r^2 q, the last step one fma: in the cell of 1 with k = 0 it is r + r^2 q, one rounding.
-    /// K = log_b 2 and 1 / ln b enter as one double each: the part below them is 0.3 of 2^-53 of the result at the
-    /// most (it costs about 0.3 ULP, for the large arguments, where k K is the result, and a second fma on the chain).
+    /// The design of ARM's optimized-routines `log` (MIT, math/log.c). There is no division. x = z 2^k and z in one of
+    /// 2^S::logn cells of [0.7, 1.42) by the integer difference of the bits of x and of `S::off` (k in the top twelve
+    /// bits, the cell in the bits below: no conversion, no comparison); log z = log c + log1p(r) with r = z invc - 1
+    /// (one fma; exact in the cell of 1, where invc = 1), log1p(r) = r + r^2 q(r), q in Estrin form (poly::log_tab,
+    /// gen_log_coeffs.py). The result is ((k K + log c) + r) + r^2 q, the last step one fma: in the cell of 1 with k = 0
+    /// it is r + r^2 q, one rounding. K = log_b 2 and 1 / ln b enter as one double each: the part below them is 0.3 of
+    /// 2^-53 of the result at the most (it costs about 0.3 ULP, for the large arguments, where k K is the result, and a
+    /// second fma on the chain).
+    ///
+    /// 128 cells and a polynomial of degree 4 (`poly::log_tab::g128`): the entry {invc, log c} of a lane is one 16-byte
+    /// load at a scalar offset, no gather instruction (AVX2 and scalar; on the 20 machines of the CI of 2026-12-18 a
+    /// gather of the same table was 9% (Zen 3) and 28% (Zen 4 and 5) slower than the loads, and 3% faster on the three
+    /// Intel machines). AVX-512 does not come here: `log_gm_impl` is shorter and more accurate.
     ///
     /// The correction moves z by c 2^-k, and r by c 2^-k invc. It is added late (see below), so the polynomial does not
     /// wait for it. The factor 2^-k is built from the bits of tmp (the top twelve are k) as -2 2^-k, the bits
     /// 0xC000... - (k << 52): a number for every k up to 1024 (the bits 0x8000..., -0, there) and not an infinity as
     /// -2^-k itself would be (0xBFF0... - (k << 52) is -inf at 1024, and c times it a NaN for an x above 1.49e308). The
     /// factor 2 is taken off the other factor, (r - 1) / 2.
-    template<class C, bool Corr, ArithBackend B>
+    template<LogBase L, bool Corr, ArithBackend B>
     VX_INLINE typename B::val log_tab_impl(B b, typename B::val x, typename B::val shift, typename B::val c) {
-        namespace T = poly::log_tab;
+        using S = poly::log_tab::g128;
+        using C = log_constants<S, L>;
         const auto ix   = b.to_bits(x);
-        const auto tmp  = b.isub(ix, kbits<T::off>(b));
+        const auto tmp  = b.isub(ix, kbits<S::off>(b));
         const auto m    = b.iand(tmp, kbits<0xfff0000000000000ULL>(b));              // k << 52
         const auto kd   = b.sub(b.top12_to_double(tmp), shift);                  // k, the exponent of x
         const auto z    = b.from_bits(b.isub(ix, m));                            // x 2^-k, in [off, 2 off)
-        const auto idx  = b.ishr(tmp, T::cell_shift);                            // the cell in the low three bits
-        const auto invc = b.from_bits(b.lookup8_bits(T::invc, idx));
-        const auto logc = b.from_bits(b.lookup8_bits(C::logc, idx));
+        typename B::val invc, logc;
+        // twice the cell (the cell is the bits below k, cut to the table): the index of the pair in the table
+        const auto i2 = b.iand(b.ishr(tmp, S::cell_shift - 1), kbits<2 * ((std::uint64_t{1} << S::logn) - 1)>(b));
+        b.lookup_pair_bits(log_pairs<C>::tab.data(), i2, invc, logc);
         const auto r    = b.fma(z, invc, b.k(-1.0));
         const auto r2   = b.mul(r, r);
         const auto r4   = b.mul(r2, r2);
@@ -520,47 +550,119 @@ namespace math::kernels {
         else u = b.fma(rc, b.k(C::s_hi), hi);
         return b.fma(r2, q, u);
     }
-    template<class C, ArithBackend B>
+    template<LogBase L, ArithBackend B>
     VX_INLINE typename B::val log_tab(B b, typename B::val x, typename B::val shift) {
-        return log_tab_impl<C, false, B>(b, x, shift, shift);
+        return log_tab_impl<L, false, B>(b, x, shift, shift);
     }
 
-    /// The logarithm in the base of `C` of any double, with the special values of C: log(+-0) = -inf, log(x < 0) = NaN,
+    /// log(x + c) in the base `L` by `vgetmantpd` and `vgetexppd`, for AVX-512 (the backends with `B::zmm`), for any
+    /// double x: no branch, no special arm and no scaling of subnormals, because the two instructions take every
+    /// class of operand. For a positive x, m is its mantissa in [0.75, 1.5) and -e the exponent that goes with it
+    /// (x = m 2^e: `vgetexppd` of m less that of x); for a negative x (-inf too) m is NaN (`_MM_MANT_SIGN_nan`), for +-0
+    /// it is +-1 and for +inf it is 1, with e = -inf or +inf (the cell is 0 and r finite whatever m is), and a NaN stays
+    /// one (so log(+-0) = -inf, log(-x) = NaN, log(inf) = inf, log(NaN) = NaN come out of the arithmetic, and a
+    /// subnormal is normalised by `vgetexppd`).
+    ///
+    /// The cell of m is the low four bits of the top of its bits, which `poly::log_gm` lays out so that the cells 0 and
+    /// 15 hold m = 1 with invc = 1 (so r = m - 1 is exact next to 1); the two tables of 16 are read by `vpermi2pd`
+    /// (it reads four bits of the index, so the index needs no mask). log_b x = e K + log c + r (s + r Q(r)) with
+    /// r = m invc - 1, Q of degree 8 by Horner (8 fma, 11 in all), s = 1 / ln b and K = log_b 2 (the coefficients of Q
+    /// are already scaled by s). Taken from the AVX-512 research of this repository, which follows the logarithm
+    /// of Intel's SVML. 19 vector instructions against 23 of `log_tab` with 16 cells.
+    ///
+    /// With `Corr` the argument is x + c, c the part of it that rounding left out of x (no larger than half an ULP of
+    /// x; `log1p_core` and the hyperbolic functions): log(x + c) = log(x) + c / x to first order (c / x is under
+    /// 2^-53, so the second order is under 2^-106), and c / x = c 2^-e / (m (1 + r) / ... ) = t (1 - r + r^2 ...) with
+    /// t = c 2^-e invc (`vscalefpd`: one instruction, and finite for every e of a normal x). Only t (1 - r) is needed
+    /// (the r^2 left over is under 3% of a quantity below 2^-53 of x), added to the sum that holds the result, scaled
+    /// by s, in one fma at the end: the correction does not delay the polynomial.
+    template<LogBase L, bool Corr, ArithBackend B>
+    VX_INLINE typename B::val log_gm_impl(B b, typename B::val x, typename B::val c) {
+        using G = std::conditional_t<L == LogBase::Ln, poly::log_gm::Ln,
+                  std::conditional_t<L == LogBase::Log2, poly::log_gm::Log2,
+                  std::conditional_t<L == LogBase::Log10, poly::log_gm::Log10, poly::log_gm::Half>>>;
+        const auto m    = b.getmant75(x);
+        const auto en   = b.sub(b.getexp(m), b.getexp(x));   // -e
+        const auto idx  = b.ishr(b.to_bits(m), 48);
+        const auto invc = b.from_bits(b.lookup16_bits(poly::log_gm::invc, idx));
+        const auto logc = b.from_bits(b.lookup16_bits(G::logc, idx));
+        const auto r    = b.fma(m, invc, b.k(-1.0));
+        auto q = b.k(G::q[8]);
+        for (int i = 7; i >= 0; --i) q = b.fma(q, r, b.k(G::q[i]));
+        typename B::val hi;
+        if constexpr (G::k == 1.0) hi = b.sub(logc, en);
+        else hi = b.fma(en, b.k(-G::k), logc);
+        const auto p = b.fma(r, q, b.k(G::s));   // s (1 + r Q(r))
+        const auto out = b.fma(r, p, hi);
+        if constexpr (Corr) {
+            const auto t = b.mul(b.scale2(c, en), invc);                  // c 2^-e invc
+            return b.fma(b.mul(t, b.sub(b.k(1.0), r)), b.k(G::s), out);   // s t (1 - r)
+        } else {
+            static_cast<void>(c);
+            return out;
+        }
+    }
+    template<LogBase L, ArithBackend B>
+    VX_INLINE typename B::val log_gm(B b, typename B::val x) {
+        static_assert(L != LogBase::Half);
+        return log_gm_impl<L, false, B>(b, x, x);
+    }
+
+    /// log(x + c) in the base `L`, `Corr` form of the logarithm of this backend (`log_gm_impl` or `log_tab_impl`).
+    template<LogBase L, ArithBackend B>
+    VX_INLINE typename B::val log_corr(B b, typename B::val x, typename B::val c) {
+        if constexpr (B::zmm) return log_gm_impl<L, true, B>(b, x, c);
+        else return log_tab_impl<L, true, B>(b, x, b.k(0.0), c);
+    }
+
+    /// The second evaluation of `log_family`, for the lanes that are not ordinary numbers: a subnormal x is scaled by
+    /// 2^54 and 54 is taken off the exponent, and `log_specials` applies the C results. Behind a call that is not
+    /// inlined: the caller keeps the short path only, and the optimizer cannot split the function in a way that
+    /// leaves half of this arm in the loop that calls it (the same shape as `pow_wide_call`).
+    template<LogBase L, ArithBackend B>
+    [[gnu::noinline, gnu::cold]] typename B::val log_family_special(B b, typename B::val x) {
+        const auto tiny = b.abs(x);
+        const auto up   = b.select_lt(tiny, b.k(std::numeric_limits<double>::min()), b.k(0x1p54), b.k(1.0));
+        const auto sh   = b.select_lt(tiny, b.k(std::numeric_limits<double>::min()), b.k(54.0), b.k(0.0));
+        return log_specials<B>(b, x, log_tab<L, B>(b, b.mul(x, up), sh));
+    }
+
+    /// The logarithm in the base `L` of any double, with the special values of C: log(+-0) = -inf, log(x < 0) = NaN,
     /// log(+inf) = +inf, NaN kept, and the subnormals included.
     ///
-    /// The special values and the subnormals take a second evaluation that runs only when some lane needs it: it
-    /// scales a subnormal x by 2^54 and takes 54 off the exponent, and applies `log_specials`. The lanes that need
-    /// nothing get the same bits from it, so a result never depends on the neighbours.
-    template<class C, ArithBackend B>
+    /// On AVX-512 that is `log_gm`. Elsewhere the special values and the subnormals take a second evaluation
+    /// (`log_family_special`) that runs only when some lane needs it, behind one test that every lane is an ordinary
+    /// number. The lanes that need nothing get the same bits from it, so a result never depends on the neighbours.
+    template<LogBase L, ArithBackend B>
     VX_INLINE typename B::val log_family(B b, typename B::val x) {
-        auto out = log_tab<C, B>(b, x, b.k(0.0));
-        // One test tells whether every lane is an ordinary number, in [DBL_MIN, DBL_MAX] (zeros, subnormals, negative
-        // numbers, infinities and NaNs take the second evaluation).
-        if (!b.all_normal_positive(x)) {
-            const auto tiny = b.abs(x);
-            const auto up   = b.select_lt(tiny, b.k(std::numeric_limits<double>::min()), b.k(0x1p54), b.k(1.0));
-            const auto sh   = b.select_lt(tiny, b.k(std::numeric_limits<double>::min()), b.k(54.0), b.k(0.0));
-            out = log_specials<B>(b, x, log_tab<C, B>(b, b.mul(x, up), sh));
+        if constexpr (B::zmm) {
+            return log_gm<L, B>(b, x);
+        } else {
+            auto out = log_tab<L, B>(b, x, b.k(0.0));
+            // One test tells whether every lane is an ordinary number, in [DBL_MIN, DBL_MAX] (zeros, subnormals,
+            // negative numbers, infinities and NaNs take the second evaluation).
+            if (!b.all_normal_positive(x)) [[unlikely]] out = log_family_special<L, B>(b, x);
+            return out;
         }
-        return out;
     }
 
     /// ln x for every double, the special values of C and the subnormals included (`log_family`). Measured max error
-    /// 2.4 ULP (dense search; 2.2 on [0.5, 2], 1.7 below 1e-10 and above 1e10), against 1.5 (AVX2) and 2.7 (AVX-512)
-    /// for Intel SVML's default tier and 1.6 for glibc's libmvec. log2 has 2.5 and log10 2.2.
+    /// 2.2 ULP with AVX2 and scalar (dense search, 2 000 000 points an interval: 2.18 on [1.417, 2], 1.89 on [0.5,
+    /// 0.708], 1.8 or less elsewhere) and 1.55 with AVX-512 (`log_gm_impl`), against 1.5 (AVX2) and 2.7 (AVX-512) for
+    /// Intel SVML's default tier and 1.6 for glibc's libmvec. log2 has 2.06 and 1.91 (AVX-512), log10 1.73 and 2.13.
     template<ArithBackend B>
     VX_INLINE typename B::val log_core(B b, typename B::val x) {
-        return log_family<poly::log_tab::Ln, B>(b, x);
+        return log_family<LogBase::Ln, B>(b, x);
     }
     /// log2 x, the same kernel with the series scaled by 1/ln 2 (so there is no multiplication by it afterwards).
     template<ArithBackend B>
     VX_INLINE typename B::val log2_core(B b, typename B::val x) {
-        return log_family<poly::log_tab::Log2, B>(b, x);
+        return log_family<LogBase::Log2, B>(b, x);
     }
     /// log10 x, the same kernel with the series scaled by 1/ln 10.
     template<ArithBackend B>
     VX_INLINE typename B::val log10_core(B b, typename B::val x) {
-        return log_family<poly::log_tab::Log10, B>(b, x);
+        return log_family<LogBase::Log10, B>(b, x);
     }
 
     /// e^-z for 0 <= z <= 1.6 to within 2e-4 (the Taylor polynomial of degree 8). Only for the first-order corrections
@@ -1089,9 +1191,10 @@ namespace math::kernels {
         }
         return r;
     }
-    /// log1p(x) for every double, max error 2.7 ULP (dense search, 2 000 000 points an interval: 2.63 in [0.01, 1], 2.44 in
-    /// [0.01, 0.25], 2.41 in [1, 1e5], 1.5 below 0.01, where the late correction of `log_tab_impl` rounds with the sum
-    /// that holds the result): log1p(+-0) = +-0 and log1p(x) = x for |x| < 2^-53, log1p(-1) =
+    /// log1p(x) for every double, max error 2.2 ULP (dense search, 2 000 000 points an interval: 2.13 in [1, 1e5], 2.05
+    /// in [2e-8, 0.01] and in [-0.01, 0.01] with AVX2 and scalar, where the late correction of `log_tab_impl` rounds with
+    /// the sum that holds the result, and 1.95 with AVX-512, `log_gm_impl`): log1p(+-0) = +-0 and log1p(x) = x for
+    /// |x| < 2^-53, log1p(-1) =
     /// -inf, log1p(x < -1) = NaN, log1p(+inf) = +inf, NaN kept. u = 1 + x rounded, and c = x - (u - 1) what that
     /// rounding lost (exact for -1 < x < 2^53, and beyond that c / u is under 2^-53 and the result over 36 where it
     /// is not needed): log(u + c) is the table logarithm of u (`log_tab_impl`) with c moved into the reduced argument
@@ -1102,7 +1205,7 @@ namespace math::kernels {
     VX_INLINE typename B::val log1p_core(B b, typename B::val x) {
         const auto u   = b.add(b.k(1.0), x);
         const auto c   = b.sub(x, b.sub(u, b.k(1.0)));                    // what the sum lost
-        const auto r   = b.copysign(log_tab_impl<poly::log_tab::Ln, true, B>(b, u, b.k(0.0), c), x);
+        const auto r   = b.copysign(log_corr<LogBase::Ln, B>(b, u, c), x);
         return log1p_repair<B>(b, u, x, r);
     }
     template<ArithBackend B>
@@ -1281,8 +1384,8 @@ namespace math::kernels {
     VX_INLINE typename B::val hyperbolic_huge(B b, typename B::val a, typename B::val r) {
         return b.select_lt(b.k(0x1p510), a, b.add(log_core<B>(b, a), b.k(poly::k_ln2)), r);
     }
-    /// asinh(x) = copysign(log(|x| + sqrt(|x|^2 + 1)), x), max error 2.7 ULP (dense search, 2 000 000 points an interval:
-    /// 2.63 on [-3, 3], 2.15 on [3, 1e8]).
+    /// asinh(x) = copysign(log(|x| + sqrt(|x|^2 + 1)), x), max error 2.3 ULP (dense search, 2 000 000 points an interval:
+    /// 2.25 on [-3, 3], 1.77 on [3, 1e8]).
     ///
     /// With y = |x| + sqrt(|x|^2 + 1), y^2 = 1 + 2 |x| y, so asinh(x) = log1p(w) / 2 with w = 2 |x| y. That w is as exact
     /// as y is in relative terms, where log(y) would need y to 2^-53 absolute (y is 1 + |x| for small |x|, which asks
@@ -1311,15 +1414,15 @@ namespace math::kernels {
         const auto u   = b.fma(n2, yh, one);
         const auto nm  = b.sub(one, u);
         const auto c   = b.fma(n2, yl, b.fma(n2, yh, nm));
-        auto r = log_tab_impl<poly::log_tab::Half, true, B>(b, u, b.k(0.0), c);
+        auto r = log_corr<LogBase::Half, B>(b, u, c);
         if (!b.all_bits_slt(b.to_bits(ax), kbits<0x5FD0000000000000ULL>(b))) {   // every lane below 2^510 (and a number)
             r = hyperbolic_huge<B>(b, ax, r);
             r = keep_nan<B>(b, x, r);
         }
         return b.copysign(r, x);
     }
-    /// acosh(x) = log(x + sqrt(x^2 - 1)) for x >= 1, max error 2.5 ULP (dense search, 2 000 000 points an interval:
-    /// 2.29 on [1, 3], 2.50 on 1 + t); x < 1 gives NaN.
+    /// acosh(x) = log(x + sqrt(x^2 - 1)) for x >= 1, max error 2.3 ULP (dense search, 2 000 000 points an interval:
+    /// 2.31 on [1, 3], 2.26 on 1 + t); x < 1 gives NaN.
     ///
     /// As `asinh_core`: y = x + Q, Q = sqrt(x^2 - 1), and y^2 = 1 + 2 Q y, so acosh(x) = log1p(w) / 2 with w = 2 Q y: a
     /// product, whose two factors are known to a relative 2^-53 and whose rounding an fma recovers (the difference
@@ -1346,7 +1449,7 @@ namespace math::kernels {
         const auto nm  = b.sub(one, u);
         const auto ca  = b.fma(p, yh, nm);                                // what u = 1 + p yh lost
         const auto c   = b.add(ca, b.fma(p, ey, b.mul(h2, b.add(q, yh))));
-        auto r = log_tab_impl<poly::log_tab::Half, true, B>(b, u, b.k(0.0), c);
+        auto r = log_corr<LogBase::Half, B>(b, u, c);
         // Every lane in [1, 2^510): bits(x) + 2^62 + 2^52 (so that 1.0 gets 2^63, and a signed comparison orders as an
         // unsigned one) is below the same for 2^510.
         if (!b.all_bits_slt(b.iadd(b.to_bits(x), kbits<0x4010000000000000ULL>(b)), kbits<0x9FE0000000000000ULL>(b))) {
@@ -1356,8 +1459,8 @@ namespace math::kernels {
         }
         return r;
     }
-    /// atanh(x) = copysign(log((1 + |x|) / (1 - |x|)) / 2, x), max error 2.4 ULP (dense search, 2 000 000 points an interval:
-    /// 2.39 on [-0.99, 0.99], 2.12 on 1 - t); exactly odd; |x| = 1 gives +-inf (the
+    /// atanh(x) = copysign(log((1 + |x|) / (1 - |x|)) / 2, x), max error 2.0 ULP (dense search, 2 000 000 points an interval:
+    /// 2.01 on [-0.99, 0.99], 1.77 on 1 - t); exactly odd; |x| = 1 gives +-inf (the
     /// quotient is +inf), |x| > 1 gives NaN (the quotient is negative), NaN gives NaN and atanh(+-0) = +-0.
     ///
     /// u = np / d with np = 1 + |x| and d = 1 - |x|, rounded, would pass the roundings of np, of d (up to one ULP each)
@@ -1382,7 +1485,7 @@ namespace math::kernels {
         const auto e   = b.fma(b.neg(u), d, np);                  // np - u d, exact
         const auto g   = b.add(b.fma(b.neg(u), dl, e), enp);      // (1 + |x|) - u (1 - |x|)
         const auto c   = b.mul(g, b.fma(u, b.k(0.5), b.k(0.5)));  // g / (1 - |x|), 1 / (1 - |x|) = (u + 1) / 2
-        const auto r   = log_tab_impl<poly::log_tab::Half, true, B>(b, u, b.k(0.0), c);
+        const auto r   = log_corr<LogBase::Half, B>(b, u, c);
         return b.copysign(log1p_repair<B>(b, u, u, r), x);
     }
 
@@ -1823,20 +1926,21 @@ namespace math::kernels {
         return b.fma(v, t, c[0]);
     }
 
-    /// Q(u) for u in the first to the last piece of `poly::ninv_rows` (the table `table`, whose lowest piece is the
+    /// Q(u) for u in the first to the last piece of `poly::ninv_rows` (the table `Tab`, whose lowest piece is the
     /// row `Base` of the bits of u shifted by `index_shift`): the piece is named by the exponent and the top mantissa
     /// bits of u, the polynomial of its row is evaluated at v = u - (the centre of the piece), exact. A u beyond the
     /// pieces (below the first, at or above the end, negative, infinite) reads the last row and gives some finite
-    /// value or a NaN, which the caller discards or keeps (a NaN u gives a NaN).
-    template<ArithBackend B, std::uint64_t Base>
-    VX_INLINE typename B::val ninv_rows_eval(B b, const double* table, typename B::val u) {
+    /// value or a NaN, which the caller discards or keeps (a NaN u gives a NaN). `Tab` is a template argument so that
+    /// AVX-512 can read the rows from registers (`lookup_rows`).
+    template<ArithBackend B, std::uint64_t Base, const double* Tab>
+    VX_INLINE typename B::val ninv_rows_eval(B b, typename B::val u) {
         namespace R = poly::ninv_rows;
         static_assert(R::degree == 11);
         const auto bits = b.to_bits(u);
         const auto row  = b.isub(b.ishr(bits, R::index_shift), kbits<Base>(b));
         const auto tc   = b.from_bits(b.iadd(b.iand(bits, kbits<R::centre_mask>(b)), kbits<R::centre_half>(b)));
         const auto v    = b.sub(u, tc);
-        const auto c = b.template lookup_rows<12, static_cast<unsigned>(R::rows), R::stride_log2>(table, row);
+        const auto c = b.template lookup_rows<12, static_cast<unsigned>(R::rows), R::stride_log2, Tab>(Tab, row);
         return ninv_rows_polynomial<B>(b, c, v);
     }
 
@@ -1855,7 +1959,7 @@ namespace math::kernels {
     VX_INLINE typename B::val normal_inv_core(B b, typename B::val p) {
         namespace R = poly::ninv_rows;
         const auto s = b.min(p, b.sub(b.k(1.0), p));   // vminpd: a NaN p gives the second operand, a NaN
-        const auto q = ninv_rows_eval<B, R::normal_base>(b, R::normal_rows, s);
+        const auto q = ninv_rows_eval<B, R::normal_base, R::normal_rows>(b, s);
         auto z = b.fma(b.add(q, q), p, b.neg(q));
         if (b.any_lt(s, b.k(R::normal_u_min)))
             z = b.select_lt(s, b.k(R::normal_u_min), normal_inv_wide_core<B>(b, p), z);
@@ -1871,7 +1975,7 @@ namespace math::kernels {
         namespace R = poly::ninv_rows;
         const auto ax = b.abs(x);
         const auto t  = b.sub(b.k(1.0), ax);
-        const auto q  = ninv_rows_eval<B, R::erf_base>(b, R::erf_rows, t);
+        const auto q  = ninv_rows_eval<B, R::erf_base, R::erf_rows>(b, t);
         auto r = b.mul(x, q);
         // 1 - |x| rounds to 1 for |x| <= 2^-54 (the tie goes to 1), which is past the last piece of the table, where
         // its polynomial is not Q at all (0.8945 where Q(1) = sqrt(pi)/2 = 0.88623). There erfinv(x) is x sqrt(pi)/2
