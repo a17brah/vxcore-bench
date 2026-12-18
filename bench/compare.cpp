@@ -230,7 +230,7 @@ int main(int argc, char** argv) {
     }
 }
 
-// Portability to older glibc (Colab): the static libstdc++ built against glibc 2.39 references two functions added
+// Portability to older glibc (some cloud VMs): the static libstdc++ built against glibc 2.39 references two functions added
 // in 2.36 and 2.38. Defined here over older entry points, so the binary needs only glibc 2.35.
 #include <sys/random.h>
 extern "C" unsigned long vxb_strtoul_old(const char*, char**, int) __asm__("strtoul");
