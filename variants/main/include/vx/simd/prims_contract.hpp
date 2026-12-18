@@ -19,6 +19,8 @@
 ///   - `gather_adjacent(base, k, lo, hi)` is `lo = base[k]`, `hi = base[k + 1]` in every lane, for a table index `k`
 ///     of int32 (`idx`) or of int64 lanes, by loads of 16 bytes at scalar offsets: no gather instruction.
 ///   - `load_first(p, n)` reads `p[0..n)` and nothing else; `store_first(p, n, v)` writes `p[0..n)` and nothing else.
+///   - `splat_const<C>()` is `splat(static_cast<std::int64_t>(C))` for a compile-time `C`: the same bits, built by the
+///     cheapest instruction of the ABI (on AVX2 and AVX-512 a load of one 8-byte constant, see `ConstBits`).
 
 #include "vx/base/config.hpp"
 #include "vx/simd/abi.hpp"
@@ -35,6 +37,17 @@ namespace detail {
 
     template<class Abi>
     struct Prims;
+
+    /// The 8-byte object that `splat_const<C>` of the x86 ABIs broadcasts from memory: one load uop. `splat(C)` of the
+    /// same integer is built in a general register (`movabs`, `vmovq`, `vpbroadcastq`: two uops on port 5, which the
+    /// shuffles and much of a kernel's integer work use too), and the optimizer turns a `set1`, a cast of a broadcast
+    /// double or a constant array back into that form; it leaves a broadcast alone that takes the address of an
+    /// object. Hidden visibility keeps the access `rip`-relative in a shared library (`VxLocalize.cmake` makes the
+    /// symbol private in the end anyway).
+    template<std::uint64_t C>
+    struct [[gnu::visibility("hidden")]] ConstBits {
+        alignas(8) static constexpr std::uint64_t value = C;
+    };
 
     /// A register pair: `lo` holds the lower lanes.
     template<class R>
@@ -62,6 +75,7 @@ namespace detail {
         { P::zero_i64() } -> std::same_as<typename P::i64>;
         { P::splat(d) } -> std::same_as<typename P::f64>;
         { P::splat(s) } -> std::same_as<typename P::i64>;
+        { P::template splat_const<std::uint64_t{0x3FF0000000000000}>() } -> std::same_as<typename P::i64>;
         { P::iota_i64() } -> std::same_as<typename P::i64>;
         { P::load(cpd) } -> std::same_as<typename P::f64>;
         { P::loadu(cpd) } -> std::same_as<typename P::f64>;

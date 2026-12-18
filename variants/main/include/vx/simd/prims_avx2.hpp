@@ -36,6 +36,18 @@ namespace detail {
 
     inline constexpr LeftPackTable k_left_pack{};
 
+    /// `_mm256_set1_epi64x(C)` for a compile-time `C`, as one `vbroadcastsd` from the 8-byte object `ConstBits<C>`
+    /// (see there for why the plain `set1` is two uops on port 5). Zero and all ones need no load.
+    template<std::uint64_t C>
+    VX_INLINE __m256i splat_const_256() noexcept {
+        if constexpr (C == 0)
+            return _mm256_setzero_si256();
+        else if constexpr (C == ~std::uint64_t{0})
+            return _mm256_set1_epi64x(-1);
+        else
+            return _mm256_castpd_si256(_mm256_broadcast_sd(reinterpret_cast<const double*>(&ConstBits<C>::value)));
+    }
+
     template<>
     struct Prims<abi::Avx2> {
         static constexpr std::size_t lanes = 4u;
@@ -49,6 +61,10 @@ namespace detail {
         VX_INLINE static i64 zero_i64() noexcept { return _mm256_setzero_si256(); }
         VX_INLINE static f64 splat(double v) noexcept { return _mm256_set1_pd(v); }
         VX_INLINE static i64 splat(std::int64_t v) noexcept { return _mm256_set1_epi64x(v); }
+        template<std::uint64_t C>
+        VX_INLINE static i64 splat_const() noexcept {
+            return splat_const_256<C>();
+        }
         VX_INLINE static i64 iota_i64() noexcept { return _mm256_setr_epi64x(0, 1, 2, 3); }
 
         VX_INLINE static f64 load(const double* p) noexcept { return _mm256_load_pd(p); }
@@ -206,8 +222,8 @@ namespace detail {
             const __m128i hi32 =
                     _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(a, _mm256_setr_epi32(1, 3, 5, 7, 1, 3, 5, 7)));
             const __m256d hi = _mm256_cvtepi32_pd(hi32);
-            const __m256i lo_bits = _mm256_or_si256(_mm256_and_si256(a, _mm256_set1_epi64x(0xFFFFFFFFLL)),
-                                                    _mm256_set1_epi64x(0x4330000000000000LL)); // 2^52 + lo
+            const __m256i lo_bits = _mm256_or_si256(_mm256_and_si256(a, splat_const_256<0xFFFFFFFFULL>()),
+                                                    splat_const_256<0x4330000000000000ULL>()); // 2^52 + lo
             const __m256d lo = _mm256_sub_pd(_mm256_castsi256_pd(lo_bits), _mm256_set1_pd(4503599627370496.0));
             return _mm256_add_pd(_mm256_mul_pd(hi, _mm256_set1_pd(4294967296.0)), lo);
         }

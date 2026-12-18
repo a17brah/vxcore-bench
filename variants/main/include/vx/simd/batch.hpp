@@ -107,6 +107,16 @@ public:
         return Batch{detail::FromRegister{}, r};
     }
 
+    /// Every lane holds the integer `C`, wrapped to the lane type: `Batch(T(C))` with the cheapest construction the ABI
+    /// has for a compile-time value. On AVX2 and AVX-512 that is a broadcast from memory, where the constructor builds
+    /// the value in a general register (two uops on port 5 for every constant of a kernel that is not inlined, see
+    /// `detail::ConstBits`).
+    template<std::uint64_t C>
+    [[nodiscard]] VX_INLINE static Batch splat_const() noexcept requires(!is_float)
+    {
+        return from_register(P::template splat_const<C>());
+    }
+
     /// Lane `i` holds `i`.
     [[nodiscard]] VX_INLINE static Batch iota() noexcept {
         if constexpr (is_float)
@@ -312,7 +322,7 @@ public:
     /// The magnitude of `magnitude` with the sign bit of `sign`.
     [[nodiscard]] VX_INLINE friend Batch copysign(const Batch& magnitude, const Batch& sign) noexcept requires is_float
     {
-        const auto sign_bit = P::splat(static_cast<std::int64_t>(0x8000000000000000ULL));
+        const auto sign_bit = P::template splat_const<0x8000000000000000ULL>();
         return from_register(P::bitcast_f64(P::bit_or(P::bit_and(sign_bit, P::bitcast_i64(sign.data)),
                                                        P::bit_andnot(sign_bit, P::bitcast_i64(magnitude.data)))));
     }
@@ -375,7 +385,8 @@ template<class Abi>
 /// feed to an inverse distribution function.
 template<class Abi>
 [[nodiscard]] VX_INLINE Batch<double, Abi> to_uniform_open(const Batch<std::uint64_t, Abi>& x) noexcept {
-    const auto with_exponent = (x >> 12) | Batch<std::uint64_t, Abi>(0x4330000000000000ULL); // 2^52 + k
+    using U = Batch<std::uint64_t, Abi>;
+    const auto with_exponent = (x >> 12) | U::template splat_const<0x4330000000000000ULL>(); // 2^52 + k
     return (bit_cast<double>(with_exponent) - (4503599627370496.0 - 0.5)) * 0x1.0p-52;
 }
 

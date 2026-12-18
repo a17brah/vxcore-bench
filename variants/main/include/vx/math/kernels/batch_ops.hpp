@@ -30,7 +30,7 @@ namespace math::kernels {
         using U = Batch<std::uint64_t, Abi>;
         const V clamped = min(max(n, V(-2098.0)), V(2098.0));
         const U exponent = bit_cast<std::uint64_t>(convert<std::int64_t>(round_to_index(clamped)));
-        V scale = bit_cast<double>((exponent + U(1023u)) << 52);
+        V scale = bit_cast<double>((exponent + U::template splat_const<1023u>()) << 52);
         scale = select(n > V(1024.0), V(std::numeric_limits<double>::infinity()), scale);
         scale = select(n < V(-1022.0), V(0.0), scale);
         return mantissa * scale;
@@ -162,7 +162,7 @@ namespace math::kernels {
         /// `-|x|`: the sign bit set, one `vpor`; NaN stays NaN.
         VX_INLINE static V nabs(const V& x) noexcept {
             static_assert(zmm);
-            return bit_cast<double>(bit_cast<std::uint64_t>(x) | U(0x8000000000000000ULL));
+            return bit_cast<double>(bit_cast<std::uint64_t>(x) | kbits<0x8000000000000000ULL>());
         }
         /// `a b + c` with its one rounding toward zero (`vfmadd {rz-sae}`). With a positive sum in [2^52, 2^53) (an
         /// ulp of 1) it is the floor of the sum: the integer part of `a b` plus the integer in `c`.
@@ -204,7 +204,7 @@ namespace math::kernels {
                 first  = select_sign(odd, b, a);
                 second = select_sign(odd, a, b);
             } else {
-                const U m  = select(bit_cast<std::int64_t>(odd) < Batch<std::int64_t, Abi>(0), U(0xFFFFFFFFFFFFFFFFULL), U(0));
+                const U m  = select(bit_cast<std::int64_t>(odd) < Batch<std::int64_t, Abi>(0), kbits<~0ULL>(), kbits<0>());
                 const U ua = bit_cast<std::uint64_t>(a), ub = bit_cast<std::uint64_t>(b);
                 const U t  = (ua ^ ub) & m;
                 first      = bit_cast<double>(ua ^ t);
@@ -215,10 +215,10 @@ namespace math::kernels {
         /// `x = m * 2^e` with `m` in [0.5, 1), for a positive normal `x`.
         VX_INLINE static void frexp_parts(const V& x, V& m, V& e) noexcept {
             const U bits = bit_cast<std::uint64_t>(x);
-            m = bit_cast<double>((bits & U(0x000FFFFFFFFFFFFFULL)) | U(0x3FE0000000000000ULL));
-            const U biased = (bits >> 52) & U(0x7FFULL);
+            m = bit_cast<double>((bits & kbits<0x000FFFFFFFFFFFFFULL>()) | kbits<0x3FE0000000000000ULL>());
+            const U biased = (bits >> 52) & kbits<0x7FFULL>();
             // A small integer to double through the 2^52 offset, then the bias.
-            e = bit_cast<double>(biased | U(0x4330000000000000ULL)) - V(4503599627370496.0 + 1022.0);
+            e = bit_cast<double>(biased | kbits<0x4330000000000000ULL>()) - V(4503599627370496.0 + 1022.0);
         }
 
         /// `a < b ? t : f`.
@@ -362,7 +362,12 @@ namespace math::kernels {
         // The bits of a double as an unsigned 64-bit integer, for table-driven kernels. Integer arithmetic wraps
         // modulo 2^64; shifts are logical.
         using bits = U;
-        VX_INLINE static U ku(std::uint64_t c) noexcept { return U(c); }
+        /// The integer `C` in every lane, for a compile-time `C`: a load from memory on AVX2 and AVX-512, where `U(C)`
+        /// builds it in a general register (see `detail::ConstBits`). Written `kbits<C>(b)` in a kernel.
+        template<std::uint64_t C>
+        VX_INLINE static U kbits() noexcept {
+            return U::template splat_const<C>();
+        }
         VX_INLINE static U to_bits(const V& a) noexcept { return bit_cast<std::uint64_t>(a); }
         VX_INLINE static V from_bits(const U& a) noexcept { return bit_cast<double>(a); }
         VX_INLINE static U iadd(const U& a, const U& b) noexcept { return a + b; }
@@ -392,8 +397,8 @@ namespace math::kernels {
             else
 #endif
             {
-                const U kb = (a + ku(1075ULL << 52)) >> 52;
-                return bit_cast<double>(kb + ku(0x4330000000000000ULL)) - V(0x1p52 + 1075.0);
+                const U kb = (a + kbits<1075ULL << 52>()) >> 52;
+                return bit_cast<double>(kb + kbits<0x4330000000000000ULL>()) - V(0x1p52 + 1075.0);
             }
         }
         /// Whether every lane is in [DBL_MIN, DBL_MAX], a positive normal number. Like `any_lt`, only for skipping work
@@ -408,7 +413,7 @@ namespace math::kernels {
                 return _mm512_fpclass_pd_mask(x.data, 0xFF) == 0;
             else
 #endif
-                return all_bits_slt(to_bits(x) + ku(0x7ff0000000000000ULL), ku(0xffe0000000000000ULL));
+                return all_bits_slt(to_bits(x) + kbits<0x7ff0000000000000ULL>(), kbits<0xffe0000000000000ULL>());
         }
         /// `table[i]` in every lane, `i` in [0, size of the table) (the same caution as `lookup`).
         VX_INLINE static U lookup_bits(const std::uint64_t* table, const U& i) noexcept {

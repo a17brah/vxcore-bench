@@ -24,6 +24,20 @@ namespace detail {
         VX_INLINE static i64 zero_i64() noexcept { return _mm512_setzero_si512(); }
         VX_INLINE static f64 splat(double v) noexcept { return _mm512_set1_pd(v); }
         VX_INLINE static i64 splat(std::int64_t v) noexcept { return _mm512_set1_epi64(v); }
+        /// One `vbroadcastsd` from memory (see `ConstBits`); zero and all ones need no load. Written as the broadcast
+        /// of a vector holding the bits as a `double`, which GCC 14 keeps as that instruction (from the object, or
+        /// from a constant it folds the load into): a `set1` of the integer, or of the double through a cast, is
+        /// built in a general register.
+        template<std::uint64_t C>
+        VX_INLINE static i64 splat_const() noexcept {
+            if constexpr (C == 0)
+                return _mm512_setzero_si512();
+            else if constexpr (C == ~std::uint64_t{0})
+                return _mm512_set1_epi64(-1);
+            else
+                return _mm512_castpd_si512(
+                        _mm512_broadcastsd_pd(_mm_load_sd(reinterpret_cast<const double*>(&ConstBits<C>::value))));
+        }
         VX_INLINE static i64 iota_i64() noexcept { return _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7); }
 
         VX_INLINE static f64 load(const double* p) noexcept { return _mm512_load_pd(p); }

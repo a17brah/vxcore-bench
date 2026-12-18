@@ -98,7 +98,7 @@ namespace math::kernels {
         b.swap_sign(b.to_bits(v), v, v, vref, vref);   // void: first = sign bit set ? b : a, second = the other
         // The bits of a double as a 64-bit unsigned integer (wrapping arithmetic, logical shifts).
         typename B::bits;
-        { b.ku(std::uint64_t{}) }    -> std::same_as<typename B::bits>;
+        { b.template kbits<std::uint64_t{}>() } -> std::same_as<typename B::bits>;   // the constant C in every lane
         { b.to_bits(v) }            -> std::same_as<typename B::bits>;
         { b.from_bits(b.to_bits(v)) } -> std::same_as<typename B::val>;
         { b.iadd(b.to_bits(v), b.to_bits(v)) } -> std::same_as<typename B::bits>;
@@ -119,6 +119,14 @@ namespace math::kernels {
         { b.pool(pool_probe)(std::size_t{}) } -> std::same_as<typename B::val>;   // constant i of a `ConstPool`, see there
         { B::zmm } -> std::convertible_to<bool>;   // 512-bit operations exist (reduce16, lookup16, scale_floor, nabs, fma_rz), AVX-512 only
     };
+
+    /// The integer constant `C` as bits in every lane. `C` is a template argument so that a backend can load it from
+    /// memory: a constant built in a general register costs two uops on port 5 every time a kernel that is not
+    /// inlined rebuilds it, up to a quarter of the time of a logarithm (`Prims::splat_const`, `detail::ConstBits`).
+    template<std::uint64_t C, class B>
+    [[nodiscard]] VX_INLINE typename B::bits kbits(const B& b) {
+        return b.template kbits<C>();
+    }
 
     // `add(v, k(-c))` stands for `sub(v, k(c))` (bit-identical; the emitter has no constant-operand sub).
     // Special values (NaN, infinities, zeros, arguments outside the domain) are handled by selects at the end of each
@@ -286,9 +294,12 @@ namespace math::kernels {
     template<ArithBackend B>
     VX_INLINE typename B::val exp_beyond(B b, typename B::val y, typename B::bits sbits, typename B::val n,
                                          typename B::val ax, double limit, double far, typename B::val out) {
-        const auto lo   = b.select_bits_lt(b.k(0.0), n, b.ku(0), b.ku(0x6000000000000000ULL));
-        const auto s1   = b.from_bits(b.isub(b.ku(0x7000000000000000ULL), lo));
-        const auto s2   = b.from_bits(b.iadd(b.isub(sbits, b.ku(0x3010000000000000ULL)), lo));
+        // 0x6000..., 0x7000... and 0x3010... are the bits of the doubles 2^513, 2^769 and 2^-254. Written as those, they
+        // add no integer constant to a function whose size decides whether a caller's loop inlines it (the arm itself
+        // runs rarely, so how its constants are loaded does not matter).
+        const auto lo   = b.select_bits_lt(b.k(0.0), n, kbits<0>(b), b.to_bits(b.k(0x1p513)));
+        const auto s1   = b.from_bits(b.isub(b.to_bits(b.k(0x1p769)), lo));
+        const auto s2   = b.from_bits(b.iadd(b.isub(sbits, b.to_bits(b.k(0x1p-254))), lo));
         const auto huge = b.mul(s1, s1);
         const auto edge = b.mul(b.fma(y, s2, s2), s1);
         return b.select_lt(b.k(limit), ax, b.select_lt(b.k(far), b.abs(n), huge, edge), out);
@@ -474,8 +485,8 @@ namespace math::kernels {
     VX_INLINE typename B::val log_tab_impl(B b, typename B::val x, typename B::val shift, typename B::val c) {
         namespace T = poly::log_tab;
         const auto ix   = b.to_bits(x);
-        const auto tmp  = b.isub(ix, b.ku(T::off));
-        const auto m    = b.iand(tmp, b.ku(0xfff0000000000000ULL));              // k << 52
+        const auto tmp  = b.isub(ix, kbits<T::off>(b));
+        const auto m    = b.iand(tmp, kbits<0xfff0000000000000ULL>(b));              // k << 52
         const auto kd   = b.sub(b.top12_to_double(tmp), shift);                  // k, the exponent of x
         const auto z    = b.from_bits(b.isub(ix, m));                            // x 2^-k, in [off, 2 off)
         const auto idx  = b.ishr(tmp, T::cell_shift);                            // the cell in the low three bits
@@ -500,7 +511,7 @@ namespace math::kernels {
             // invc), the sign in the bits of the scale. (r - 1) / 2 is rounded: 1e-16 of a factor that needs 1e-3. The
             // bits of -2 2^-k are 0xC000... - (k << 52), the exponent field 1024 - k: -0 for k = 1024 (c is of no
             // weight there), and k stays in [-53, 1024] for every lane that is not repaired.
-            const auto nsci = b.mul(b.from_bits(b.isub(b.ku(0xC000000000000000ULL), m)), invc);
+            const auto nsci = b.mul(b.from_bits(b.isub(kbits<0xC000000000000000ULL>(b), m)), invc);
             const auto rmh  = b.fma(r, b.k(0.5), b.k(-0.5));
             rc = b.fma(b.mul(c, nsci), rmh, r);
         }
@@ -685,7 +696,7 @@ namespace math::kernels {
     /// and NaN change sign too.
     template<ArithBackend B>
     VX_INLINE typename B::val flip_sign(B b, typename B::val v) {
-        return b.from_bits(b.iadd(b.to_bits(v), b.ku(1ULL << 63)));
+        return b.from_bits(b.iadd(b.to_bits(v), kbits<1ULL << 63>(b)));
     }
 
     /// log(x) = hi + lo for a positive normal x, given by its bits `ix`, hi the double nearest to the sum k ln2 + log c + r -
@@ -708,16 +719,16 @@ namespace math::kernels {
     VX_INLINE void pow_log_wide(B b, typename B::bits ix, typename B::val shift, typename B::val& hi, typename B::val& lo) {
         namespace T = poly::pow_wide_tab;
         // The top twelve bits of tmp are k + 1075 (never negative), its low 52 bits are those of bits(x) - OFF.
-        const auto tmp = b.isub(ix, b.ku(T::log_off - (1075ULL << 52)));
-        const auto row = b.iand(b.ishr(tmp, T::log_bucket_shift - 1), b.ku(2 * 63));             // 2 * bucket
+        const auto tmp = b.isub(ix, kbits<T::log_off - (1075ULL << 52)>(b));
+        const auto row = b.iand(b.ishr(tmp, T::log_bucket_shift - 1), kbits<2 * 63>(b));             // 2 * bucket
         // k + 1075 turned into a double through 2^52 and corrected: k - shift.
-        const auto kd  = b.sub(b.from_bits(b.iadd(b.ishr(tmp, 52), b.ku(0x4330000000000000ULL))), b.add(b.k(0x1p52 + 1075.0), shift));
-        const auto z   = b.from_bits(b.iadd(b.iand(tmp, b.ku(0x000fffffffffffffULL)), b.ku(T::log_off)));
+        const auto kd  = b.sub(b.from_bits(b.iadd(b.ishr(tmp, 52), kbits<0x4330000000000000ULL>(b))), b.add(b.k(0x1p52 + 1075.0), shift));
+        const auto z   = b.from_bits(b.iadd(b.iand(tmp, kbits<0x000fffffffffffffULL>(b)), kbits<T::log_off>(b)));
         // The entry is {logc, w}: w is logctail with invc in its low 18 bits (poly::pow_wide_tab::log_tab). Those bits stay
         // in logctail as noise of at most 2^-34 of it, 2^-78 in all.
         typename B::val logc, logctail;
         b.lookup_pair_bits(T::log_tab, row, logc, logctail);
-        const auto invc = b.from_bits(b.ishl(b.iand(b.to_bits(logctail), b.ku(0x3ffff)), 45));
+        const auto invc = b.from_bits(b.ishl(b.iand(b.to_bits(logctail), kbits<0x3ffff>(b)), 45));
 
         const auto r   = b.fma(z, invc, b.k(-1.0));                                // exact
         const auto ar  = b.mul(b.k(-0.5), r);
@@ -767,7 +778,7 @@ namespace math::kernels {
         r      = b.add(r, el);
         // The entry j = n mod 64 is the pair {tail, sbits} at 2 j; adding n << 46 to sbits puts the exponent in.
         typename B::val tail, sb;
-        b.lookup_pair_bits(reinterpret_cast<const double*>(T::exp_tab), b.iand(b.ishl(u, 1), b.ku(2 * 63)), tail, sb);
+        b.lookup_pair_bits(reinterpret_cast<const double*>(T::exp_tab), b.iand(b.ishl(u, 1), kbits<2 * 63>(b)), tail, sb);
         const auto sbits = b.iadd(b.to_bits(sb), b.ishl(u, T::exp_n_shift));
         const auto r2    = b.mul(r, r);
         const auto p01   = b.fma(b.k(T::exp_p[1]), r, b.k(T::exp_p[0]));
@@ -776,7 +787,7 @@ namespace math::kernels {
         const auto s1    = b.fma(r2, p01, s0);
         const auto tmp   = b.fma(b.mul(r2, r2), p23, s1);             // tail + r + r^2 P(r)
         auto out = b.fma(b.from_bits(sbits), tmp, b.from_bits(sbits));
-        const auto bias = b.select_bits_lt(b.k(0.0), eh, b.ku(static_cast<std::uint64_t>(-1009) << 52), b.ku(1022ULL << 52));
+        const auto bias = b.select_bits_lt(b.k(0.0), eh, kbits<static_cast<std::uint64_t>(-1009) << 52>(b), kbits<1022ULL << 52>(b));
         const auto s2   = b.from_bits(b.iadd(sbits, bias));       // 2^(n/64) / 2^1009 (eh > 0) or 2^1022 times it
         const auto y2   = b.fma(s2, tmp, s2);
         // Where y2 < 1 (the results that are subnormal): 1 + y2 is rounded once to the grid of 2^-52, with the
@@ -817,10 +828,10 @@ namespace math::kernels {
                            typename B::val& lo4, typename B::val& r3, typename B::val& poly) {
         namespace T = poly::pow_tab;
         // The top twelve bits of tmp are k + 1075 (never negative), its low 52 bits are those of bits(x) - OFF.
-        const auto tmp = b.isub(ix, b.ku(T::log_off - (1075ULL << 52)));
+        const auto tmp = b.isub(ix, kbits<T::log_off - (1075ULL << 52)>(b));
         // k + 1075 turned into a double through 2^52 and corrected: k - shift.
-        const auto kd  = b.sub(b.from_bits(b.iadd(b.ishr(tmp, 52), b.ku(0x4330000000000000ULL))), b.add(b.k(0x1p52 + 1075.0), shift));
-        const auto z   = b.from_bits(b.iadd(b.iand(tmp, b.ku(0x000fffffffffffffULL)), b.ku(T::log_off)));
+        const auto kd  = b.sub(b.from_bits(b.iadd(b.ishr(tmp, 52), kbits<0x4330000000000000ULL>(b))), b.add(b.k(0x1p52 + 1075.0), shift));
+        const auto z   = b.from_bits(b.iadd(b.iand(tmp, kbits<0x000fffffffffffffULL>(b)), kbits<T::log_off>(b)));
         // The bucket is bits 49 to 51 of tmp (`lookup8_bits` reads the low three bits of its index).
         const auto bucket = b.ishr(tmp, T::log_bucket_shift);
         const auto invc   = b.from_bits(b.lookup8_bits(T::log_invc_bits, bucket));
@@ -995,10 +1006,10 @@ namespace math::kernels {
         // negative with 2^53 added. The bits of a reach compare as the numbers do (it is not negative, and a NaN is
         // above 704.5), so the difference of the bits is negative exactly when the reach is below 704.5. The sign bit of
         // the AND of the three is set when all hold.
-        const auto ax_  = b.iadd(ix, b.ku(0x7ff0000000000000ULL));
-        const auto okx  = b.iand(ax_, b.iadd(ax_, b.ku(1ULL << 53)));
-        const auto okq  = b.isub(b.to_bits(pow_reach<B>(b, y, eh)), b.ku(std::bit_cast<std::uint64_t>(704.5)));
-        const bool ordinary = b.all_bits_slt(b.iand(okx, okq), b.ku(0));
+        const auto ax_  = b.iadd(ix, kbits<0x7ff0000000000000ULL>(b));
+        const auto okx  = b.iand(ax_, b.iadd(ax_, kbits<1ULL << 53>(b)));
+        const auto okq  = b.isub(b.to_bits(pow_reach<B>(b, y, eh)), kbits<std::bit_cast<std::uint64_t>(704.5)>(b));
+        const bool ordinary = b.all_bits_slt(b.iand(okx, okq), kbits<0>(b));
         if (!ordinary) [[unlikely]] return pow_wide_call<B>(b, x, y);
         return pow_exp<B>(b, eh, pow_el<B>(b, y, lh, eh, ll, l4, r3, pl));
     }
@@ -1021,7 +1032,7 @@ namespace math::kernels {
         f = b.fma(n, b.k(-0x1.abc9e3b39803fp-56), f);
         const auto f2 = b.mul(f, f);
         const auto p  = b.fma(f2, horner_pairs<B>(b, f, f2, E::expm1_q), f);        // e^f - 1
-        const auto t = b.from_bits(b.iadd(b.ishl(b.to_bits(z), 52), b.ku(0x3FF0000000000000ULL)));   // 2^n
+        const auto t = b.from_bits(b.iadd(b.ishl(b.to_bits(z), 52), kbits<0x3FF0000000000000ULL>(b)));   // 2^n
         return b.fma(p, t, b.sub(t, b.k(1.0)));
     }
 
@@ -1043,7 +1054,7 @@ namespace math::kernels {
         g = b.fma(n, b.k(-0x1.abc9e3b39803fp-57), g);
         const auto g2 = b.mul(g, g);
         const auto p  = b.fma(g2, horner_pairs<B>(b, g, g2, E::expm1_q2), g);       // (e^(2g) - 1) / 2
-        const auto t2 = b.from_bits(b.iadd(b.ishl(b.to_bits(z), 52), b.ku(0x4000000000000000ULL)));   // 2^(n+1)
+        const auto t2 = b.from_bits(b.iadd(b.ishl(b.to_bits(z), 52), kbits<0x4000000000000000ULL>(b)));   // 2^(n+1)
         const auto q  = b.fma(p, t2, b.fma(t2, b.k(0.5), b.k(-1.0)));   // e^(2a) - 1 = p 2^(n+1) + (2^n - 1)
         return b.copysign(b.div(q, b.add(q, b.k(2.0))), x);
     }
@@ -1118,7 +1129,7 @@ namespace math::kernels {
         // Every lane normal and finite: |x| - DBL_MIN, as an unsigned integer, below inf - DBL_MIN; written as a signed
         // comparison after adding 2^63 to both sides.
         const bool ordinary =
-                b.all_bits_slt(b.iadd(b.to_bits(ax), b.ku(0x7FF0000000000000ULL)), b.ku(0xFFE0000000000000ULL));
+                b.all_bits_slt(b.iadd(b.to_bits(ax), kbits<0x7FF0000000000000ULL>(b)), kbits<0xFFE0000000000000ULL>(b));
         auto xin = ax;
         if (!ordinary) {   // lanes that are not normal take a harmless argument; their results are replaced below
             xin = b.select_lt(ax, b.k(std::numeric_limits<double>::min()), b.mul(ax, b.k(0x1p54)), ax);
@@ -1128,12 +1139,12 @@ namespace math::kernels {
         // be = the biased exponent, as a double. tm = round(be / 3) + 682 in its low bits (1.5 2^52 above): 2^q is the
         // exponent field round(be / 3) + 682 - 1023 = round(be / 3) - 341, which is round(E / 3) as 1023 = 3 * 341, and
         // k = be - 3 round(be / 3).
-        const auto be    = b.sub(b.from_bits(b.iadd(b.ishr(bits, 52), b.ku(0x4330000000000000ULL))), b.k(0x1p52));
+        const auto be    = b.sub(b.from_bits(b.iadd(b.ishr(bits, 52), kbits<0x4330000000000000ULL>(b))), b.k(0x1p52));
         const auto magic = b.k(0x1.8p52 + 682.0);
         const auto tm    = b.fma(be, b.k(1.0 / 3.0), magic);
         const auto kk    = b.fma(b.sub(tm, magic), b.k(-3.0), be);
         const auto scale = b.from_bits(b.ishl(b.to_bits(tm), 52));
-        const auto m  = b.from_bits(b.iadd(b.iand(bits, b.ku(0x000FFFFFFFFFFFFFULL)), b.ku(0x3FF0000000000000ULL)));
+        const auto m  = b.from_bits(b.iadd(b.iand(bits, kbits<0x000FFFFFFFFFFFFFULL>(b)), kbits<0x3FF0000000000000ULL>(b)));
         const auto cs = b.mul(b.fma(kk, b.fma(kk, b.k(C::B), b.k(C::A)), b.k(1.0)), scale);   // 2^(k/3) 2^q
         // r0 on a grid of 2^-17: the last step adds the shift, which rounds, and the shift is taken off.
         constexpr std::size_t n = std::size(C::R);
@@ -1255,13 +1266,13 @@ namespace math::kernels {
     /// the half.
     template<int Halvings, ArithBackend B>
     VX_INLINE typename B::val reciprocal_rough(B b, typename B::val q) {
-        return b.from_bits(b.isub(b.ku(0x7FDE6238DA3C2118ULL - (static_cast<std::uint64_t>(Halvings) << 52)), b.to_bits(q)));
+        return b.from_bits(b.isub(kbits<0x7FDE6238DA3C2118ULL - (static_cast<std::uint64_t>(Halvings) << 52)>(b), b.to_bits(q)));
     }
     /// `-reciprocal_rough<Halvings>(q)`: the same bits with the sign set (the constant plus 2^63, no borrow reaches it),
     /// for a remainder computed with the opposite sign.
     template<int Halvings, ArithBackend B>
     VX_INLINE typename B::val negative_reciprocal_rough(B b, typename B::val q) {
-        return b.from_bits(b.isub(b.ku(0xFFDE6238DA3C2118ULL - (static_cast<std::uint64_t>(Halvings) << 52)), b.to_bits(q)));
+        return b.from_bits(b.isub(kbits<0xFFDE6238DA3C2118ULL - (static_cast<std::uint64_t>(Halvings) << 52)>(b), b.to_bits(q)));
     }
     /// The result of asinh and acosh for an argument above 2^510, where 2 x^2 would overflow: log(x) + ln 2, which they
     /// are there to within 2^-1000. Applied to the lanes above 2^510 (so every lane has one value, whatever the lanes
@@ -1301,7 +1312,7 @@ namespace math::kernels {
         const auto nm  = b.sub(one, u);
         const auto c   = b.fma(n2, yl, b.fma(n2, yh, nm));
         auto r = log_tab_impl<poly::log_tab::Half, true, B>(b, u, b.k(0.0), c);
-        if (!b.all_bits_slt(b.to_bits(ax), b.ku(0x5FD0000000000000ULL))) {   // every lane below 2^510 (and a number)
+        if (!b.all_bits_slt(b.to_bits(ax), kbits<0x5FD0000000000000ULL>(b))) {   // every lane below 2^510 (and a number)
             r = hyperbolic_huge<B>(b, ax, r);
             r = keep_nan<B>(b, x, r);
         }
@@ -1338,7 +1349,7 @@ namespace math::kernels {
         auto r = log_tab_impl<poly::log_tab::Half, true, B>(b, u, b.k(0.0), c);
         // Every lane in [1, 2^510): bits(x) + 2^62 + 2^52 (so that 1.0 gets 2^63, and a signed comparison orders as an
         // unsigned one) is below the same for 2^510.
-        if (!b.all_bits_slt(b.iadd(b.to_bits(x), b.ku(0x4010000000000000ULL)), b.ku(0x9FE0000000000000ULL))) {
+        if (!b.all_bits_slt(b.iadd(b.to_bits(x), kbits<0x4010000000000000ULL>(b)), kbits<0x9FE0000000000000ULL>(b))) {
             r = hyperbolic_huge<B>(b, x, r);
             r = b.select_lt(x, b.k(1.0), b.k(std::numeric_limits<double>::quiet_NaN()), r);
             r = keep_nan<B>(b, x, r);
@@ -1813,17 +1824,17 @@ namespace math::kernels {
     }
 
     /// Q(u) for u in the first to the last piece of `poly::ninv_rows` (the table `table`, whose lowest piece is the
-    /// row `base` of the bits of u shifted by `index_shift`): the piece is named by the exponent and the top mantissa
+    /// row `Base` of the bits of u shifted by `index_shift`): the piece is named by the exponent and the top mantissa
     /// bits of u, the polynomial of its row is evaluated at v = u - (the centre of the piece), exact. A u beyond the
     /// pieces (below the first, at or above the end, negative, infinite) reads the last row and gives some finite
     /// value or a NaN, which the caller discards or keeps (a NaN u gives a NaN).
-    template<ArithBackend B>
-    VX_INLINE typename B::val ninv_rows_eval(B b, const double* table, std::uint64_t base, typename B::val u) {
+    template<ArithBackend B, std::uint64_t Base>
+    VX_INLINE typename B::val ninv_rows_eval(B b, const double* table, typename B::val u) {
         namespace R = poly::ninv_rows;
         static_assert(R::degree == 11);
         const auto bits = b.to_bits(u);
-        const auto row  = b.isub(b.ishr(bits, R::index_shift), b.ku(base));
-        const auto tc   = b.from_bits(b.iadd(b.iand(bits, b.ku(R::centre_mask)), b.ku(R::centre_half)));
+        const auto row  = b.isub(b.ishr(bits, R::index_shift), kbits<Base>(b));
+        const auto tc   = b.from_bits(b.iadd(b.iand(bits, kbits<R::centre_mask>(b)), kbits<R::centre_half>(b)));
         const auto v    = b.sub(u, tc);
         const auto c = b.template lookup_rows<12, static_cast<unsigned>(R::rows), R::stride_log2>(table, row);
         return ninv_rows_polynomial<B>(b, c, v);
@@ -1844,7 +1855,7 @@ namespace math::kernels {
     VX_INLINE typename B::val normal_inv_core(B b, typename B::val p) {
         namespace R = poly::ninv_rows;
         const auto s = b.min(p, b.sub(b.k(1.0), p));   // vminpd: a NaN p gives the second operand, a NaN
-        const auto q = ninv_rows_eval<B>(b, R::normal_rows, R::normal_base, s);
+        const auto q = ninv_rows_eval<B, R::normal_base>(b, R::normal_rows, s);
         auto z = b.fma(b.add(q, q), p, b.neg(q));
         if (b.any_lt(s, b.k(R::normal_u_min)))
             z = b.select_lt(s, b.k(R::normal_u_min), normal_inv_wide_core<B>(b, p), z);
@@ -1860,7 +1871,7 @@ namespace math::kernels {
         namespace R = poly::ninv_rows;
         const auto ax = b.abs(x);
         const auto t  = b.sub(b.k(1.0), ax);
-        const auto q  = ninv_rows_eval<B>(b, R::erf_rows, R::erf_base, t);
+        const auto q  = ninv_rows_eval<B, R::erf_base>(b, R::erf_rows, t);
         auto r = b.mul(x, q);
         // 1 - |x| rounds to 1 for |x| <= 2^-54 (the tie goes to 1), which is past the last piece of the table, where
         // its polynomial is not Q at all (0.8945 where Q(1) = sqrt(pi)/2 = 0.88623). There erfinv(x) is x sqrt(pi)/2
@@ -2239,7 +2250,7 @@ namespace math::kernels {
         const auto par = b.sub(q, b.mul(b.k(2.0), b.floor(b.mul(q, b.k(0.5)))));   // 1 for an odd q, else 0
         typename B::val top, bot;
         tan_operands<B>(b, b.pool(trig_pool), r, b.mul(r, r),
-                        b.select_bits_lt(b.k(0.5), par, b.ku(0x8000000000000000ULL), b.ku(0)), top, bot);
+                        b.select_bits_lt(b.k(0.5), par, kbits<0x8000000000000000ULL>(b), kbits<0>(b)), top, bot);
         const auto sgn = b.select_lt(par, b.k(0.5), b.k(1.0), b.k(-1.0));          // tan = -cot for an odd q
         const auto w = b.div(top, bot);
         return b.mul(sgn, b.fma(b.mul(rl, sgn), b.fma(w, w, b.k(1.0)), w));

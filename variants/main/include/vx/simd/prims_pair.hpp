@@ -29,6 +29,10 @@ namespace detail {
         VX_INLINE static i64 zero_i64() noexcept { return {H::zero_i64(), H::zero_i64()}; }
         VX_INLINE static f64 splat(double v) noexcept { return {H::splat(v), H::splat(v)}; }
         VX_INLINE static i64 splat(std::int64_t v) noexcept { return {H::splat(v), H::splat(v)}; }
+        template<std::uint64_t C>
+        VX_INLINE static i64 splat_const() noexcept {
+            return {H::template splat_const<C>(), H::template splat_const<C>()};
+        }
         VX_INLINE static i64 iota_i64() noexcept {
             return {H::iota_i64(), H::add(H::iota_i64(), H::splat(static_cast<std::int64_t>(HL)))};
         }

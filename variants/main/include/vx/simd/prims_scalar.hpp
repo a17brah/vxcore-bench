@@ -26,6 +26,10 @@ namespace detail {
         VX_INLINE static constexpr i64 zero_i64() noexcept { return 0; }
         VX_INLINE static constexpr f64 splat(double v) noexcept { return v; }
         VX_INLINE static constexpr i64 splat(std::int64_t v) noexcept { return v; }
+        template<std::uint64_t C>
+        VX_INLINE static constexpr i64 splat_const() noexcept {
+            return static_cast<std::int64_t>(C);
+        }
         VX_INLINE static constexpr i64 iota_i64() noexcept { return 0; }
 
         VX_INLINE static f64 load(const double* p) noexcept { return *p; }
