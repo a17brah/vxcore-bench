@@ -8,6 +8,9 @@ Speed and accuracy of vxcore's vectorized math functions (`exp`, `log`, `sin`, `
 - `bench/compare.cpp` times each function over interleaved rounds, in rotating order. It reports ns per element,
   the max ULP error over the benchmark range, and the paired margin of vxcore over the faster of SVML's default tier and
   libmvec, as a median with its 10th and 90th percentiles.
+- `bench/implied_vol.cpp` times vxcore's implied Black volatility (one option, one batch, and the span kernels
+  of a variant that carries `src/`) on two datasets, ns per option; it writes `<variant>.ivol.txt`. Run only those
+  variants with the workflow's `variants` input.
 - `bench/op_costs.cpp` measures the latency and throughput of single instructions; `bench/gather_cost.cpp` measures
   the cost of a hardware gather.
 

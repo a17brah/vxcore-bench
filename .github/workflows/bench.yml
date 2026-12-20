@@ -15,6 +15,9 @@ on:
       functions:
         description: "functions to time, space separated (empty: all)"
         default: ""
+      variants:
+        description: "variants to build and run, space separated (empty: all)"
+        default: ""
 
 permissions:
   contents: read
@@ -51,7 +54,7 @@ jobs:
       - name: build
         run: |
           export SVML_LIB=$(bash ci/get_svml.sh)
-          bash ci/build.sh
+          bash ci/build.sh ${{ inputs.variants }}
       - name: run
         env:
           XBENCH_ROUNDS: ${{ inputs.rounds }}

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Runs the built benchmarks on this machine and writes results/<tag>/: cpu.txt, op_costs.txt and <variant>.txt.
+# Runs the built benchmarks on this machine and writes results/<tag>/: cpu.txt, op_costs.txt, <variant>.txt (the math
+# functions) and <variant>.ivol.txt (implied volatility, for a variant with src/; IVOL_N options, IVOL_REPS passes).
 # The variants run in turn, each at AVX2 and, when the CPU has it, AVX-512; XBENCH_ROUNDS sets the rounds.
 # Usage: bash ci/run.sh <tag> [function ...]
 set -uo pipefail
@@ -19,9 +20,18 @@ pin() { if command -v taskset >/dev/null; then taskset -c "$(( $(nproc) - 1 ))" 
 { pin "$root/out/common/op_costs_w4"; has512 && pin "$root/out/common/op_costs_w8"; } > "$r/op_costs.txt" 2>&1
 for o in "$root"/out/*/; do
     v=$(basename "$o"); [ "$v" = common ] && continue
-    {
-        echo "== AVX2"; pin "$o/bench_w4" "$@"
-        if has512; then echo "== AVX-512"; pin "$o/bench_w8" "$@"; else echo "== AVX-512: none on this CPU"; fi
-    } > "$r/$v.txt" 2>&1
+    if [ -x "$o/bench_w4" ]; then
+        {
+            echo "== AVX2"; pin "$o/bench_w4" "$@"
+            if has512; then echo "== AVX-512"; pin "$o/bench_w8" "$@"; else echo "== AVX-512: none on this CPU"; fi
+        } > "$r/$v.txt" 2>&1
+    fi
+    if [ -x "$o/ivol_w4" ]; then
+        {
+            echo "== AVX2"; pin "$o/ivol_w4" ${IVOL_N:-2000000} ${IVOL_REPS:-9}
+            if has512; then echo "== AVX-512"; pin "$o/ivol_w8" ${IVOL_N:-2000000} ${IVOL_REPS:-9}
+            else echo "== AVX-512: none on this CPU"; fi
+        } > "$r/$v.ivol.txt" 2>&1
+    fi
 done
 grep -m1 "Model name" "$r/cpu.txt"
