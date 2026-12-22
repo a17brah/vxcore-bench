@@ -9,20 +9,28 @@ Speed and accuracy of vxcore's vectorized math functions (`exp`, `log`, `sin`, `
   the max ULP error over the benchmark range, and the paired margin of vxcore over the faster of SVML's default tier and
   libmvec, as a median with its 10th and 90th percentiles.
 - `bench/implied_vol.cpp` times vxcore's implied Black volatility (one option, one batch, and the span kernels
-  of a variant that carries `src/`) on two datasets, ns per option; it writes `<variant>.ivol.txt`. Run only those
-  variants with the workflow's `variants` input.
+  of a variant that carries `src/`) on two datasets, ns per option; it writes `<variant>.ivol.txt`.
+- `bench/interp/` compares vxcore's interpolation with QuantLib's: differences, ns per query and per fit
+  (`<variant>.interp.txt`).
+- `bench/parallel.cpp` times vxcore's parallel loops, reductions and nested loops next to oneTBB, OpenMP (libgomp) and
+  Kokkos: the median ns per call, on as many threads as cores and as CPUs (`<variant>.parallel.txt`). Both are copies of
+  vxcore's `tools/interp_compare` and `tools/parallel_compare`, which describe the cases.
+- A variant's `BENCHES` file lists the benchmarks it takes part in (`math`, `ivol`, `interp`, `parallel`); the
+  workflow's `variants` input chooses the variants to run.
 - `bench/op_costs.cpp` measures the latency and throughput of single instructions; `bench/gather_cost.cpp` measures
   the cost of a hardware gather.
 
 Run: Actions -> bench -> Run workflow (number of jobs, rounds, functions). Collect:
 
 ```bash
-gh run download <run id> -D dl && python3 tools/collect.py dl results.csv
+gh run download <run id> -D dl && python3 tools/collect.py dl results.csv    # the math functions
+python3 tools/collect_core.py dl                                              # interpolation and parallel loops
 ```
 
 ## Licenses
 
 - vxcore and this repository: MIT (`LICENSE`).
 - `third_party/sleef/`: inline headers generated from SLEEF, Boost Software License 1.0 (`third_party/sleef/LICENSE.txt`).
+- QuantLib, Boost, oneTBB and Kokkos are not part of this repository: `ci/get_libs.sh` installs Ubuntu's packages.
 - Intel SVML is not part of this repository. `ci/get_svml.sh` downloads Intel's runtime (`intel-cmplr-lib-rt`) from
   PyPI at run time, under Intel's own license.
