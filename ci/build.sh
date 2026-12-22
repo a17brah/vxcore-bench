@@ -1,8 +1,8 @@
 #!/bin/bash
 # Builds the benchmarks for every variant under variants/ (or the ones named) into out/<variant>/. A variant's BENCHES
-# file lists the ones it takes part in: math, ivol, interp, parallel.
+# file lists the ones it takes part in: math, ivol, interp, parallel, random.
 # Needs g++-14; for math, Intel's runtime (libsvml.so ...) in $SVML_LIB (ci/get_svml.sh fetches it from PyPI); for
-# interp and parallel, the packages of ci/get_libs.sh.
+# random, oneMKL in $MKL_DIR (ci/get_mkl.sh, the same way); for interp and parallel, the packages of ci/get_libs.sh.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 SI=$root/third_party/sleef
@@ -33,6 +33,11 @@ for v in $variants; do
         if has interp; then # interpolation against QuantLib, whose templates are compiled as a user's AVX2 build would
             g++-14 -std=c++23 -O3 -march=x86-64-v3 -DNDEBUG -c "$root/bench/interp/ql_side.cpp" -o "$o/ql_side.o"
             $vx "$root/bench/interp/compare.cpp" $spans "$o/ql_side.o" -o "$o/interp_w$w" -lQuantLib -lm
+        fi
+        if has random; then # random draws against oneMKL
+            M=${MKL_DIR:?set MKL_DIR to the directory ci/get_mkl.sh made}
+            $vx -DVXR_MKL -I"$M/include" "$root/bench/random.cpp" "$d"/src/random*.cpp "$d/src/target.cpp" \
+                "$d/src/error.cpp" -o "$o/random_w$w" -L"$M/lib" -Wl,-rpath,"$M/lib" -lmkl_rt -lm
         fi
     done
     if has parallel; then # parallel loops: one program per runtime

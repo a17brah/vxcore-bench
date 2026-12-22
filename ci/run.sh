@@ -2,7 +2,7 @@
 # Runs the built benchmarks on this machine and writes results/<tag>/: cpu.txt, op_costs.txt, <variant>.txt (the math
 # functions), <variant>.ivol.txt (implied volatility; IVOL_N options, IVOL_REPS passes), <variant>.interp.txt
 # (interpolation) and <variant>.parallel.txt (parallel loops, on as many threads as cores and as CPUs, PARALLEL_ROUNDS
-# times in turn, not pinned).
+# times in turn, not pinned) and <variant>.random.txt (random draws, RANDOM_ROUNDS times).
 # The variants run in turn, each at AVX2 and, when the CPU has it, AVX-512; XBENCH_ROUNDS sets the rounds.
 # Usage: bash ci/run.sh <tag> [function ...]
 set -uo pipefail
@@ -40,6 +40,12 @@ for o in "$root"/out/*/; do
             echo "== AVX2"; pin "$o/interp_w4"
             if has512; then echo "== AVX-512"; pin "$o/interp_w8"; else echo "== AVX-512: none on this CPU"; fi
         } > "$r/$v.interp.txt" 2>&1
+    fi
+    if [ -x "$o/random_w4" ]; then # RANDOM_ROUNDS times; oneMKL on one thread, and held to AVX2 beside vxcore's AVX2
+        for _ in $(seq "${RANDOM_ROUNDS:-3}"); do
+            echo "== AVX2"; MKL_THREADING_LAYER=SEQUENTIAL MKL_ENABLE_INSTRUCTIONS=AVX2 pin "$o/random_w4"
+            if has512; then echo "== AVX-512"; MKL_THREADING_LAYER=SEQUENTIAL pin "$o/random_w8"; fi
+        done > "$r/$v.random.txt" 2>&1
     fi
     if [ -d "$o/parallel" ]; then
         cores=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)

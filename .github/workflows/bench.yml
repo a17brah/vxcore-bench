@@ -57,6 +57,7 @@ jobs:
         run: |
           export SVML_LIB=$(bash ci/get_svml.sh)
           bash ci/get_libs.sh $VARIANTS
+          export MKL_DIR=$(bash ci/get_mkl.sh $VARIANTS)
           bash ci/build.sh $VARIANTS
       - name: run
         env:
