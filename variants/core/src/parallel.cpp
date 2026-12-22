@@ -62,7 +62,8 @@ namespace vx {
         constexpr double k_worth_cold = 40000.0; ///< and with sleeping ones
         constexpr double k_share_warm = 1000.0;  ///< the work that repays one more awake worker
         constexpr double k_share_cold = 10000.0; ///< and one more sleeping worker
-        constexpr double k_claim = 2000.0;       ///< the work a participant takes from its share at a time
+        constexpr double k_claim = 2000.0;       ///< the work a participant takes from its share the first time
+        constexpr double k_claim_most = 20000.0; ///< claims double while they last less than half of this
         constexpr double k_claim_least = 200.0;  ///< the least it takes, near the end of its share
         constexpr double k_recruit = 2000.0;     ///< how often the caller of a region looks for idle workers
         constexpr double k_yield = 3000.0;       ///< how often a worker without work offers its core to another thread
@@ -194,7 +195,7 @@ namespace vx {
             void* context;
             std::size_t items, unit;          ///< a position stands for `unit` items
             std::uint32_t claim, claim_least; ///< in positions
-            std::uint64_t claim_ticks;        ///< what a claim should last
+            std::uint64_t claim_ticks;        ///< what a claim may grow to
             unsigned most;                    ///< the shares there may be
             std::atomic<unsigned> shares;     ///< the shares there are: the caller adds some when workers become idle
             unsigned mxcsr;
@@ -279,7 +280,9 @@ namespace vx {
                     const std::uint64_t ticks = __rdtsc() - t0;
                     done.ticks += ticks;
                     done.positions += take;
-                    // Items need not cost the same: follow the cost where this participant works.
+                    // Short claims first, for the caller recruits between them; then longer ones, for each costs a
+                    // locked instruction that waits for the stores before it. Items need not cost the same either:
+                    // follow the cost where this participant works.
                     if (ticks > 2 * r.claim_ticks) {
                         claim = std::max(1U, claim / 2);
                     } else if (take == claim && ticks < r.claim_ticks / 2 && claim < (1U << 30)) {
@@ -520,7 +523,7 @@ namespace vx {
         };
         r.claim = claim_of(k_claim);
         r.claim_least = claim_of(k_claim_least);
-        r.claim_ticks = static_cast<std::uint64_t>(k_claim * per_ns);
+        r.claim_ticks = static_cast<std::uint64_t>(k_claim_most * per_ns);
         r.mxcsr = _mm_getcsr() & ~0x3FU;
 
         // One share for the caller and one per worker that looks idle, starting after this thread's own number.
